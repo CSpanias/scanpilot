@@ -4,9 +4,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scanpilot.scanner import (
+    DetectedService,
     ScanError,
+    WebService,
     _no_dns_args,
     _read_ports,
+    _read_services,
+    _web_services,
     scan_target,
     target_directory_name,
 )
@@ -38,6 +42,34 @@ class NmapXmlTests(unittest.TestCase):
             with self.assertRaises(ScanError):
                 _read_ports(xml_path, "tcp")
 
+    def test_detects_http_and_https_from_open_tcp_services(self) -> None:
+        xml = """<nmaprun><host><ports>
+          <port protocol="tcp" portid="80"><state state="open"/><service name="http"/></port>
+          <port protocol="tcp" portid="443"><state state="open"/><service name="http" tunnel="ssl"/></port>
+          <port protocol="tcp" portid="8443"><state state="open"/><service name="https-alt"/></port>
+          <port protocol="tcp" portid="8080"><state state="closed"/><service name="http"/></port>
+          <port protocol="tcp" portid="22"><state state="open"/><service name="ssh"/></port>
+          <port protocol="tcp" portid="8000"><state state="open"/><service name="http" method="table"/></port>
+          <port protocol="tcp" portid="9000"><state state="open"/></port>
+          <port protocol="udp" portid="8081"><state state="open"/><service name="http"/></port>
+        </ports></host></nmaprun>"""
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            xml_path = Path(temp_dir) / "services.xml"
+            xml_path.write_text(xml, encoding="utf-8")
+            services = _read_services(xml_path, "tcp")
+            self.assertEqual(
+                _web_services(services),
+                (WebService(80, "http"), WebService(443, "https"), WebService(8443, "https")),
+            )
+            self.assertIn(DetectedService(22, "tcp", "ssh"), services)
+            self.assertNotIn(DetectedService(8080, "tcp", "http"), services)
+            self.assertIn(DetectedService(8000, "tcp", "unknown"), services)
+            self.assertIn(DetectedService(9000, "tcp", "unknown"), services)
+            self.assertEqual(
+                _read_services(xml_path, "udp"),
+                (DetectedService(8081, "udp", "http"),),
+            )
+
     def test_target_folder_name_is_safe(self) -> None:
         self.assertEqual(target_directory_name("2001:db8::1"), "2001_db8__1")
 
@@ -68,6 +100,22 @@ class ScanWorkflowTests(unittest.TestCase):
                     '<port protocol="udp" portid="161"><state state="open|filtered"/></port>'
                     '</ports></host></nmaprun>'
                 )
+            elif "-sC" in command and "-sU" not in command:
+                xml = (
+                    '<nmaprun><host><ports>'
+                    '<port protocol="tcp" portid="22"><state state="open"/>'
+                    '<service name="ssh"/></port>'
+                    '<port protocol="tcp" portid="80"><state state="open"/>'
+                    '<service name="http"/></port>'
+                    '</ports></host></nmaprun>'
+                )
+            elif "-sC" in command and "-sU" in command:
+                xml = (
+                    '<nmaprun><host><ports>'
+                    '<port protocol="udp" portid="53"><state state="open"/>'
+                    '<service name="domain"/></port>'
+                    '</ports></host></nmaprun>'
+                )
             else:
                 xml = "<nmaprun/>"
             output_base.with_suffix(".xml").write_text(xml, encoding="utf-8")
@@ -95,6 +143,15 @@ class ScanWorkflowTests(unittest.TestCase):
         self.assertEqual(result.tcp_open, (22, 80))
         self.assertEqual(result.udp_open, (53,))
         self.assertEqual(result.udp_ambiguous, (161,))
+        self.assertEqual(result.web_services, (WebService(80, "http"),))
+        self.assertEqual(
+            result.services,
+            (
+                DetectedService(22, "tcp", "ssh"),
+                DetectedService(80, "tcp", "http"),
+                DetectedService(53, "udp", "domain"),
+            ),
+        )
         self.assertEqual(len(commands), 4)
         self.assertEqual(
             phases,

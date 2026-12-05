@@ -10,6 +10,7 @@ ScanPilot is intentionally an orchestration and evidence tool, not an exploitati
 - [uv](https://docs.astral.sh/uv/)
 - Nmap installed and available on `PATH`
 - Root/raw-socket privileges may be needed for UDP scans
+- Optional: ffuf and a web-content wordlist, for prompted web enumeration
 
 ## Installation
 
@@ -43,6 +44,7 @@ Target-list files accept one IP address or hostname per line. Blank lines and li
 | `--timing` | `3` | Nmap timing template: `2`, `3` or `4`. |
 | `--output-dir` | `scans` | Parent directory for timestamped evidence. |
 | `--nmap` | `nmap` | Nmap executable name or path. |
+| `--wordlist` | SecLists `directory-list-2.3-medium.txt` | Wordlist for optional ffuf scans. |
 | `--version` | — | Show ScanPilot version. |
 
 Example for a lab where UDP coverage is required:
@@ -61,8 +63,11 @@ For each target, ScanPilot:
 2. Reads Nmap XML and runs default scripts and version detection (`-sC -sV`) only on TCP ports reported `open`.
 3. If `--udp` is enabled, scans the selected common UDP ports and runs `-sC -sV` only on UDP ports reported `open`.
 4. Reports `open|filtered` UDP ports separately as ambiguous, not confirmed open.
+5. After scanning, prompts to run ffuf for each HTTP or HTTPS service identified by Nmap.
 
-The terminal shows per-target scan phases and results, with an overall progress bar in interactive terminals. Nmap command output is saved to a per-target log; process failures and timeouts are surfaced in the console. ScanPilot does not use `-A`, vulnerability scripts, exploit code or credential guessing.
+The terminal shows per-target scan phases, results and suggested next steps, with an overall progress bar in interactive terminals. Suggestions are not run automatically; for example, FTP suggests trying the `anonymous` or `ftp` username if permitted, and NFS suggests `showmount -e` (which requires a mount service and may not work with NFSv4-only servers). Replace placeholders such as `<username>` and `<domain>` before running a suggested command. Nmap command output is saved to a per-target log; process failures and timeouts are surfaced in the console. ScanPilot does not use `-A`, vulnerability scripts, exploit code or credential guessing.
+
+When accepted, ffuf uses `-ac -c -ic -recursion -recursion-depth 3` and saves JSON results in the target's evidence folder. The default wordlist is `/usr/share/seclists/Discovery/Web-Content/directory-list-2.3-medium.txt`; use `--wordlist` to select another file. ffuf is optional and is never launched without confirmation. Prompts are skipped with a warning when input or output is non-interactive.
 
 Each run creates a folder named after the target or input filename, followed by a UTC timestamp to the nearest second. Runs with the same name and timestamp get a numeric suffix to avoid overwriting evidence.
 
@@ -91,4 +96,5 @@ UDP output files are added when UDP scanning is enabled; service-detection files
 - A full TCP scan can be slow. The default timeout applies to each Nmap command; a target with multiple scan phases may take longer than one timeout interval.
 - UDP `open|filtered` is inconclusive. A clean or incomplete scan does not establish that a host is secure.
 - Version detection and default scripts send probes and may affect services. Use them only within scope and consider operational impact.
+- Recursive web enumeration generates additional requests; verify the target and permitted scope before accepting an ffuf prompt.
 - UDP scans may require elevated privileges. Errors are retained in the per-target log and reported rather than silently treated as success.

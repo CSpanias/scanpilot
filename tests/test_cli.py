@@ -9,11 +9,65 @@ from unittest.mock import patch
 from rich.console import Console
 
 from scanpilot import __version__
-from scanpilot.cli import _new_run_directory, main
-from scanpilot.scanner import ScanError, ScanResult
+from scanpilot.cli import _new_run_directory, _suggest_next_step, main
+from scanpilot.scanner import DetectedService, ScanError, ScanResult
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_suggests_service_specific_steps_without_assuming_credentials(self) -> None:
+        target = "192.0.2.10"
+        self.assertEqual(
+            _suggest_next_step(target, DetectedService(2222, "tcp", "ssh")),
+            "ssh -p 2222 '<username>@192.0.2.10'",
+        )
+        ftp = _suggest_next_step(target, DetectedService(21, "tcp", "ftp"))
+        self.assertIn("ftp 192.0.2.10 21", ftp)
+        self.assertIn("anonymous", ftp)
+        self.assertIn("'ftp' as the username", ftp)
+        self.assertIn(
+            "TLS-capable FTP client",
+            _suggest_next_step(target, DetectedService(990, "tcp", "ftp", tls=True)),
+        )
+        self.assertEqual(
+            _suggest_next_step(target, DetectedService(53, "udp", "domain")),
+            "dig @192.0.2.10 -p 53 '<domain>'",
+        )
+        self.assertIn(
+            "showmount -e 192.0.2.10",
+            _suggest_next_step(target, DetectedService(2049, "tcp", "nfs")),
+        )
+        self.assertIn(
+            "showmount -e 192.0.2.10",
+            _suggest_next_step(target, DetectedService(20048, "udp", "mountd")),
+        )
+        self.assertEqual(
+            _suggest_next_step(target, DetectedService(8080, "tcp", "unknown")),
+            "Review the service details in the Nmap output.",
+        )
+
+    def test_detected_services_render_next_steps(self) -> None:
+        stdout = io.StringIO()
+
+        def fake_scan(*, target, directory, **kwargs):
+            return ScanResult(
+                target, directory, (21, 22), (), (), (),
+                (DetectedService(21, "tcp", "ftp"), DetectedService(22, "tcp", "ssh")),
+            )
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = main(["192.0.2.10", "--output-dir", temp_dir])
+
+        self.assertEqual(code, 0)
+        self.assertIn("Suggested next steps", stdout.getvalue())
+        self.assertIn("ftp 192.0.2.10 21", stdout.getvalue())
+        self.assertIn("anonymous", stdout.getvalue())
+        self.assertIn("ssh -p 22", stdout.getvalue())
+
     def test_run_directory_names_and_collision_handling(self) -> None:
         now = dt.datetime(2026, 12, 5, 15, 33, 19, 358201, tzinfo=dt.timezone.utc)
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:

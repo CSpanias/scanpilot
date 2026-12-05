@@ -6,11 +6,25 @@ import subprocess
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 
 
 class ScanError(RuntimeError):
     """Raised when an Nmap phase cannot be completed reliably."""
+
+
+@dataclass(frozen=True)
+class WebService:
+    port: int
+    scheme: Literal["http", "https"]
+
+
+@dataclass(frozen=True)
+class DetectedService:
+    port: int
+    protocol: Literal["tcp", "udp"]
+    name: str
+    tls: bool = False
 
 
 @dataclass(frozen=True)
@@ -20,6 +34,8 @@ class ScanResult:
     tcp_open: tuple[int, ...]
     udp_open: tuple[int, ...]
     udp_ambiguous: tuple[int, ...]
+    web_services: tuple[WebService, ...] = ()
+    services: tuple[DetectedService, ...] = ()
 
 
 def target_directory_name(target: str) -> str:
@@ -55,6 +71,46 @@ def _read_ports(xml_path: Path, protocol: str) -> tuple[tuple[int, ...], tuple[i
         elif state.get("state") == "open|filtered":
             ambiguous_ports.add(port_number)
     return tuple(sorted(open_ports)), tuple(sorted(ambiguous_ports))
+
+
+def _read_services(
+    xml_path: Path, protocol: Literal["tcp", "udp"]
+) -> tuple[DetectedService, ...]:
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise ScanError(f"Cannot read Nmap XML output {xml_path}: {exc}") from exc
+
+    services: set[DetectedService] = set()
+    for port in root.findall(f".//port[@protocol='{protocol}']"):
+        state = port.find("state")
+        service = port.find("service")
+        if state is None or state.get("state") != "open":
+            continue
+        name = "unknown"
+        tls = False
+        if service is not None:
+            if service.get("method") != "table":
+                name = service.get("name", "").lower() or "unknown"
+            tls = service.get("tunnel") == "ssl"
+        try:
+            port_number = int(port.attrib["portid"])
+        except (KeyError, ValueError) as exc:
+            raise ScanError(f"Invalid port entry in Nmap XML output {xml_path}") from exc
+        services.add(DetectedService(port_number, protocol, name, tls))
+    return tuple(sorted(services, key=lambda service: (service.port, service.name, service.tls)))
+
+
+def _web_services(services: tuple[DetectedService, ...]) -> tuple[WebService, ...]:
+    web: set[WebService] = set()
+    for service in services:
+        if service.protocol != "tcp" or not service.name.startswith("http"):
+            continue
+        scheme: Literal["http", "https"] = (
+            "https" if service.tls or service.name.startswith("https") else "http"
+        )
+        web.add(WebService(service.port, scheme))
+    return tuple(sorted(web, key=lambda service: (service.port, service.scheme)))
 
 
 def _run_nmap(
@@ -184,9 +240,12 @@ def scan_target(
         log_path=log_path,
         on_phase=on_phase,
     )
+    tcp_services = _read_services(directory / "tcp-services.xml", "tcp") if tcp_open else ()
+    web_services = _web_services(tcp_services)
 
     udp_open: tuple[int, ...] = ()
     udp_ambiguous: tuple[int, ...] = ()
+    udp_services: tuple[DetectedService, ...] = ()
     if udp:
         udp_args = [
             "-sU",
@@ -221,6 +280,8 @@ def scan_target(
             log_path=log_path,
             on_phase=on_phase,
         )
+        if udp_open:
+            udp_services = _read_services(directory / "udp-services.xml", "udp")
 
     return ScanResult(
         target=target,
@@ -228,4 +289,6 @@ def scan_target(
         tcp_open=tcp_open,
         udp_open=udp_open,
         udp_ambiguous=udp_ambiguous,
+        web_services=web_services,
+        services=(*tcp_services, *udp_services),
     )

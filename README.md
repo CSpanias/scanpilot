@@ -7,41 +7,14 @@ ScanPilot is intentionally an orchestration and evidence tool, not an exploitati
 ## Requirements
 
 - Python 3.10 or later
+- [uv](https://docs.astral.sh/uv/)
 - Nmap installed and available on `PATH`
 - Root/raw-socket privileges may be needed for UDP scans
 
-## Install for development
-
-From the project directory:
+## Installation
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -e .
-```
-
-On Windows, activate with `.venv\Scripts\Activate.ps1`.
-
-Alternatively, run from a checkout without installing:
-
-```bash
-PYTHONPATH=src python -m scanpilot --help
-```
-
-### Install and run with uv
-
-Install the project into its local `.venv` and run the CLI:
-
-```bash
-uv sync
-uv run scanpilot --help
-uv run python -m unittest discover -s tests -v
-```
-
-To install the command in uv's tool environment instead:
-
-```bash
-uv tool install .
+uv tool install git+https://github.com/CSpanias/scanpilot
 scanpilot --help
 ```
 
@@ -63,7 +36,7 @@ Target-list files accept one IP address or hostname per line. Blank lines and li
 | Option | Default | Description |
 | --- | --- | --- |
 | `-iL`, `--targets-file` | — | Read targets from a file instead of one positional target. |
-| `--udp` | Off | Run an additional UDP scan. |
+| `--udp` | Off | Scan the top 100 UDP ports by default, not all ports. |
 | `--udp-top-ports` | `100` | UDP port count when enabled: `20`, `100` or `1000`. |
 | `--jobs` | `1` | Maximum simultaneous targets, from `1` to `4`. |
 | `--timeout` | `1200` seconds | Per-Nmap-command timeout. |
@@ -108,14 +81,6 @@ scans/
 
 UDP output files are added when UDP scanning is enabled; service-detection files are produced only when open ports are found.
 
-## Development and tests
-
-The tests use Python's standard library and do not require Nmap:
-
-```bash
-python -m unittest discover -s tests -v
-```
-
 ## Safety and limitations
 
 - Only use ScanPilot against systems you own or are explicitly authorized to assess. The tool does not verify authorization or scope.
@@ -125,7 +90,3 @@ python -m unittest discover -s tests -v
 - UDP `open|filtered` is inconclusive. A clean or incomplete scan does not establish that a host is secure.
 - Version detection sends protocol probes. Use it only within scope and consider operational impact.
 - UDP scans may require elevated privileges. Errors are retained in the per-target log and reported rather than silently treated as success.
-
-## License
-
-MIT. See [LICENSE](LICENSE).

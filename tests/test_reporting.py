@@ -126,6 +126,36 @@ class ServiceOutputTests(unittest.TestCase):
         malformed = ServiceCheck("NFS", "Listing exports", "success", "Export list for host:\nWarning: failed")
         self.assertEqual(summarize_service(service, (malformed,))[0], "error")
 
+    def test_nfs_includes_concise_mount_results_and_propagates_errors(self) -> None:
+        service = DetectedService(2049, "tcp", "nfs")
+        exports = ServiceCheck("NFS", "Listing exports", "success", "Export list for host:\n/Share *")
+        mount = ServiceCheck(
+            "NFS mount", "Inspecting /Share", "success", "raw mount output",
+            "/Share: files: note.txt (UID 1003, GID 1003)",
+        )
+        status, message = summarize_service(service, (exports, mount))
+        self.assertEqual(status, "success")
+        self.assertIn("/Share: files: note.txt (UID 1003, GID 1003)", message)
+        self.assertNotIn("raw mount output", message)
+        failure = ServiceCheck("NFS mount", "Inspecting /Share", "error", "raw error", "/Share: mount failed")
+        self.assertEqual(summarize_service(service, (exports, failure))[0], "error")
+
+    def test_ftp_includes_download_status(self) -> None:
+        service = DetectedService(21, "tcp", "ftp")
+        login = ServiceCheck("FTP 21/tcp", "Checking anonymous login", "success", "Login accepted for ftp.")
+        download = ServiceCheck(
+            "FTP download 21/tcp", "Downloading files", "success", "raw log",
+            "FTP files downloaded to scans/ftp-21",
+        )
+        self.assertEqual(
+            summarize_service(service, (login, download)),
+            ("success", "Login accepted for ftp. FTP files downloaded to scans/ftp-21"),
+        )
+        failure = ServiceCheck(
+            "FTP download 21/tcp", "Downloading files", "error", "raw error", "FTP download incomplete"
+        )
+        self.assertEqual(summarize_service(service, (login, failure))[0], "error")
+
     def test_ftps_skip_and_empty_smb_share_list_are_not_misreported(self) -> None:
         ftps = ServiceCheck("FTP 990/tcp", "Checking anonymous login", "skipped",
                             "FTPS requires a TLS-capable client.")

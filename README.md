@@ -2,7 +2,7 @@
 
 A small Python CLI that wraps Nmap for **explicitly authorized labs and assessments**. ScanPilot runs a full TCP port scan, optionally checks a configurable number of common UDP ports, and follows up with default scripts and service detection on confirmed open ports. It keeps Nmap's normal, grepable and XML output for review.
 
-ScanPilot is intentionally an orchestration and evidence tool, not an exploitation framework. It does not run vulnerability scripts, brute-force credentials, or automatically exploit findings.
+ScanPilot is an orchestration and evidence tool, not a general-purpose exploitation framework. It does not run vulnerability scripts or brute-force credentials. NFS inspection can use the export owner's numeric identity to test access.
 
 ## Requirements
 
@@ -11,7 +11,8 @@ ScanPilot is intentionally an orchestration and evidence tool, not an exploitati
 - Nmap installed and available on `PATH`
 - Root/raw-socket privileges may be needed for UDP scans
 - Optional: ffuf and a web-content wordlist, for prompted web enumeration
-- For service checks: `whatweb`, `showmount`, `rpcinfo`, `dig`, `smbclient` and `redis-cli` as applicable
+- For service checks: `whatweb`, `showmount`, `rpcinfo`, `dig`, `smbclient`, `redis-cli` and GNU `wget` as applicable
+- NFS export inspection requires Linux, root privileges, and NFS client tools (`mount.nfs`, `mount`, `umount`, `ls` and `stat`)
 
 ## Installation
 
@@ -70,6 +71,10 @@ For each target, ScanPilot:
 
 The terminal shows per-target scan phases and concise results for each port, with an overall progress bar in interactive terminals. Checks include WhatWeb technology fingerprints; FTP logins using `anonymous` and, if rejected, `ftp`; NFS exports; registered RPC services; DNS root SOA queries; anonymous SMB shares; and unauthenticated Redis PING. NFS and RPC checks run once per host. SSH and database logins requiring credentials, FTPS and unsupported services are reported as skipped. Full tool output is saved in `service-checks.txt` in the target's evidence folder. Missing tools, failures, timeouts and unrecognized output are reported explicitly and result in a nonzero exit status.
 
+After an FTP login succeeds, ScanPilot automatically downloads the accessible directory tree with GNU `wget` into `ftp-<port>` in the target's evidence folder, and saves a separate download log. The download has **no size cap** and can take a long time or exhaust disk space. Per-connection timeouts apply, but there is no total download timeout. Partial downloads and errors are reported. Symbolic links to files are retrieved; `wget` does not recursively traverse symbolic links to directories.
+
+For each listed NFS export, ScanPilot attempts a temporary read-only mount with `nosuid`, `nodev` and `noexec`, trying the default version and then NFS 4.2, 4.1, 4.0 and 3. It lists the export's top-level entries. If listing as root fails and the export's numeric owner is visible and nonzero, it retries as that UID and GID without creating an account. Root squash cannot be determined reliably from a failed listing, and the visible owner may not be the identity needed for access. ScanPilot attempts to unmount and remove its temporary directory; if cleanup fails it reports the mount path for manual intervention.
+
 When accepted, ffuf uses `-ac -c -ic -recursion -recursion-depth 3` and saves JSON results in the target's evidence folder. The default wordlist is `/usr/share/seclists/Discovery/Web-Content/raft-medium-directories-lowercase.txt`; use `--wordlist` to select another file. If the wordlist is missing, ScanPilot asks for another path or lets you skip that ffuf scan. ffuf is optional and is never launched without confirmation. Prompts are skipped with a warning when input or output is non-interactive.
 
 Each run creates a folder named after the target or input filename, followed by a UTC timestamp to the nearest second. Runs with the same name and timestamp get a numeric suffix to avoid overwriting evidence.
@@ -85,6 +90,8 @@ scans/
         ├── tcp-services.gnmap
         ├── tcp-services.xml
         ├── service-checks.txt
+        ├── ftp-21/
+        ├── ftp-21-download.log
         ├── host-discovery.xml
         └── scanpilot.log
 ```
@@ -102,7 +109,7 @@ UDP output files are added when UDP scanning is enabled; service-detection files
 - A full TCP scan can be slow. The default timeout applies to each Nmap command; a target with multiple scan phases may take longer than one timeout interval.
 - UDP `open|filtered` is inconclusive. A clean or incomplete scan does not establish that a host is secure.
 - Version detection and default scripts send probes and may affect services. Use them only within scope and consider operational impact.
-- Service checks make additional connections, including FTP and SMB anonymous login attempts. Each check has a maximum timeout of 15 seconds per operation, or `--timeout` if shorter.
+- Service checks make additional connections, including FTP and SMB anonymous login attempts. Most operations have a timeout of 15 seconds, or `--timeout` if shorter. FTP downloads have per-connection timeouts but no total duration or size limit.
 - WhatWeb uses aggression level one and does not follow redirects, so it only fingerprints the detected URL.
 - NFS export listing requires the mount service and may not work with NFSv4-only servers. An accepted Redis PING does not imply other commands are permitted.
 - Recursive web enumeration generates additional requests; verify the target and permitted scope before accepting an ffuf prompt.

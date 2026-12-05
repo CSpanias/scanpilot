@@ -1,7 +1,13 @@
 import ftplib
+import os
+import re
+import signal
 import shutil
 import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Literal
 
 from .scanner import DetectedService, ScanResult, WebService, _web_url
@@ -13,6 +19,155 @@ class ServiceCheck:
     action: str
     status: Literal["success", "negative", "skipped", "error"]
     details: str
+    summary: str | None = None
+    username: str | None = None
+
+
+def _nfs_exports(output: str) -> list[tuple[str, str]] | None:
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines or not re.match(r"^Export list for .+:$", lines[0], re.IGNORECASE):
+        return None
+    exports = []
+    for line in lines[1:]:
+        fields = line.split(maxsplit=1)
+        if not fields[0].startswith("/") or any(ord(char) < 32 for char in fields[0]):
+            return None
+        exports.append((fields[0], fields[1] if len(fields) == 2 else ""))
+    return exports
+
+
+def _nfs_command(
+    args: list[str], timeout: int, uid: int | None = None, gid: int | None = None
+) -> subprocess.CompletedProcess[str]:
+    identity = {} if uid is None else {"user": uid, "group": gid, "extra_groups": ()}
+    process = subprocess.Popen(
+        args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace", start_new_session=True, **identity,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+        raise
+    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
+def _nfs_is_mounted(directory: Path) -> bool:
+    escaped = str(directory).replace("\\", "\\134").replace(" ", "\\040").replace(
+        "\t", "\\011"
+    ).replace("\n", "\\012")
+    with open("/proc/self/mountinfo", encoding="utf-8") as mountinfo:
+        return any(len(fields := line.split()) > 4 and fields[4] == escaped for line in mountinfo)
+
+
+def _nfs_mount_check(target: str, export: str, timeout: int) -> ServiceCheck:
+    label, action = "NFS mount", f"Inspecting {export}"
+    if sys.platform != "linux" or os.geteuid() != 0:
+        message = f"{export}: read-only mount requires Linux and root privileges"
+        return ServiceCheck(label, action, "error", message, message)
+    missing = [program for program in ("mount", "umount", "ls", "stat") if not shutil.which(program)]
+    if missing:
+        message = f"{export}: required tools not found: {', '.join(missing)}"
+        return ServiceCheck(label, action, "error", message, message)
+
+    evidence: list[str] = []
+    summary = f"{export}: mount failed"
+    status: Literal["success", "negative", "skipped", "error"] = "error"
+    directory: Path | None = None
+    mountpoint: Path | None = None
+    try:
+        directory = Path(tempfile.mkdtemp(prefix="scanpilot-nfs-"))
+        mountpoint = directory / "mount"
+        mountpoint.mkdir()
+        source = f"[{target}]:{export}" if ":" in target else f"{target}:{export}"
+        options = "ro,nosuid,nodev,noexec,soft,timeo=10,retrans=2,retry=0"
+        mounted = False
+        mounted_version = "default"
+        for version in (None, "4.2", "4.1", "4.0", "3"):
+            option = options + (f",vers={version}" if version else "")
+            command = ["mount", "-t", "nfs", "-o", option, "--", source, str(mountpoint)]
+            try:
+                result = _nfs_command(command, timeout)
+                evidence.append(
+                    f"Mount {version or 'default'}: exit {result.returncode}\n"
+                    f"{result.stdout}{result.stderr}".rstrip()
+                )
+            except subprocess.TimeoutExpired:
+                evidence.append(f"Mount {version or 'default'} timed out after {timeout} seconds.")
+                summary = f"{export}: mount timed out; see evidence"
+                break
+            if result.returncode == 0:
+                mounted = True
+                mounted_version = version or "default"
+                break
+            summary = f"{export}: mount failed; see evidence"
+            if _nfs_is_mounted(mountpoint):
+                evidence.append("Mount command failed but the mount point is active.")
+                break
+        if mounted:
+            listing = _nfs_command(["ls", "-1Ab", "--", str(mountpoint)], timeout)
+            evidence.append(f"Root listing: exit {listing.returncode}\n{listing.stdout}{listing.stderr}".rstrip())
+            identity = "root"
+            if listing.returncode:
+                owner = _nfs_command(["stat", "-c", "%u %g", "--", str(mountpoint)], timeout)
+                evidence.append(f"Export owner: exit {owner.returncode}\n{owner.stdout}{owner.stderr}".rstrip())
+                match = re.fullmatch(r"\s*(\d+)\s+(\d+)\s*", owner.stdout)
+                if owner.returncode == 0 and match and int(match.group(1)) != 0:
+                    uid, gid = (int(value) for value in match.groups())
+                    if uid >= 2**32 - 1 or gid >= 2**32 - 1:
+                        raise ValueError(f"invalid numeric owner UID {uid}, GID {gid}")
+                    os.chown(directory, uid, gid)
+                    directory.chmod(0o500)
+                    identity = f"UID {uid}, GID {gid}"
+                    listing = _nfs_command(
+                        ["ls", "-1Ab", "--", str(mountpoint)], timeout, uid=uid, gid=gid
+                    )
+                    evidence.append(
+                        f"Listing as {identity}: exit {listing.returncode}\n"
+                        f"{listing.stdout}{listing.stderr}".rstrip()
+                    )
+            if listing.returncode == 0:
+                files = listing.stdout.splitlines()
+                summary = (
+                    f"{export}: {'files: ' + ', '.join(files) if files else 'empty'} "
+                    f"({identity}; NFS {mounted_version})"
+                )
+                status = "success"
+            else:
+                summary = f"{export}: mounted, but listing failed ({identity}); see evidence"
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        evidence.append(f"NFS inspection failed: {exc}")
+        summary = f"{export}: inspection failed: {exc}"
+    finally:
+        if directory is not None:
+            try:
+                if mountpoint is not None and _nfs_is_mounted(mountpoint):
+                    try:
+                        unmount = _nfs_command(["umount", "--", str(mountpoint)], timeout)
+                        evidence.append(
+                            f"Unmount: exit {unmount.returncode}\n{unmount.stdout}{unmount.stderr}".rstrip()
+                        )
+                    except subprocess.TimeoutExpired:
+                        evidence.append(f"Unmount timed out after {timeout} seconds.")
+                    if _nfs_is_mounted(mountpoint):
+                        status = "error"
+                        summary += f"; unmount failed, mount remains at {mountpoint}"
+                        mountpoint = None
+                if mountpoint is not None:
+                    directory.chmod(0o700)
+                    if mountpoint.exists():
+                        mountpoint.rmdir()
+                    directory.rmdir()
+            except OSError as exc:
+                status = "error"
+                summary += f"; cleanup failed for {directory}: {exc}"
+                evidence.append(f"Cleanup failed: {exc}")
+    evidence.append(f"Result: {summary}")
+    return ServiceCheck(label, action, status, "\n".join(evidence), summary)
 
 
 def _ftp_check(target: str, service: DetectedService, timeout: int) -> ServiceCheck:
@@ -34,10 +189,49 @@ def _ftp_check(target: str, service: DetectedService, timeout: int) -> ServiceCh
         except (ftplib.Error, OSError, EOFError, UnicodeError) as exc:
             return ServiceCheck(label, action, "error", f"{username}: {exc}")
         else:
-            return ServiceCheck(label, action, "success", f"Login accepted for {username}.")
+            return ServiceCheck(
+                label, action, "success", f"Login accepted for {username}.", username=username
+            )
         finally:
             client.close()
     return ServiceCheck(label, action, "negative", "\n".join(denied))
+
+
+def _ftp_download(
+    target: str, port: int, username: str, directory: Path, timeout: int
+) -> ServiceCheck:
+    label, action = f"FTP download {port}/tcp", "Downloading files"
+    executable = shutil.which("wget")
+    if executable is None:
+        message = "FTP download failed: wget not found on PATH"
+        return ServiceCheck(label, action, "error", message, message)
+    destination = directory / f"ftp-{port}"
+    log_path = directory / f"ftp-{port}-download.log"
+    host = f"[{target}]" if ":" in target else target
+    command = [
+        executable, "--no-config", "--retr-symlinks", "--recursive", "--level=0",
+        "--no-parent", "--no-host-directories",
+        "--no-verbose", f"--timeout={timeout}", "--tries=1",
+        f"--directory-prefix={destination}", f"--ftp-user={username}",
+        "--ftp-password=anonymous@", f"ftp://{host}:{port}/",
+    ]
+    try:
+        destination.mkdir()
+        with log_path.open("w", encoding="utf-8") as log:
+            result = subprocess.run(
+                command, stdout=log, stderr=subprocess.STDOUT, text=True, check=False
+            )
+    except OSError as exc:
+        message = f"FTP download failed: {exc}; files may be in {destination}"
+        return ServiceCheck(label, action, "error", message, message)
+    if result.returncode:
+        message = (
+            f"FTP download incomplete (wget exit {result.returncode}); "
+            f"partial files: {destination}; log: {log_path}"
+        )
+        return ServiceCheck(label, action, "error", message, message)
+    message = f"FTP files downloaded to {destination}"
+    return ServiceCheck(label, action, "success", f"{message}\nLog: {log_path}", message)
 
 
 def _command_check(
@@ -104,14 +298,24 @@ def run_service_checks(
             record(check)
         elif protocol == "tcp" and name in {"ftp", "ftps"}:
             on_start(label, "Checking anonymous login")
-            record(_ftp_check(result.target, service, timeout))
+            check = _ftp_check(result.target, service, timeout)
+            record(check)
+            if check.status == "success" and check.username is not None:
+                on_start(label, "Downloading files")
+                record(_ftp_download(result.target, port, check.username, result.directory, timeout))
         elif name in {"nfs", "mountd"}:
             if "nfs" in host_checks:
                 continue
             host_checks.add("nfs")
             label, action = "NFS", "Listing exports"
             on_start(label, action)
-            record(_command_check(label, action, "showmount", ["-e", result.target], timeout))
+            check = _command_check(label, action, "showmount", ["-e", result.target], timeout)
+            record(check)
+            exports = _nfs_exports(check.details) if check.status == "success" else None
+            if exports:
+                for export, _ in exports:
+                    on_start(label, f"Inspecting {export}")
+                    record(_nfs_mount_check(result.target, export, timeout))
         elif name in {"rpcbind", "nlockmgr"}:
             if "rpc" in host_checks:
                 continue

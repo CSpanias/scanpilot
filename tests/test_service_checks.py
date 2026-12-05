@@ -1,13 +1,21 @@
 import ftplib
+import os
+import shutil
+import socket
 import socketserver
 import subprocess
+import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from scanpilot.scanner import DetectedService, ScanResult
-from scanpilot.service_checks import ServiceCheck, _command_check, _ftp_check, run_service_checks
+from scanpilot.service_checks import (
+    ServiceCheck, _command_check, _ftp_check, _ftp_download, _nfs_command, _nfs_mount_check,
+    run_service_checks,
+)
 
 
 class ServiceCheckTests(unittest.TestCase):
@@ -19,6 +27,7 @@ class ServiceCheckTests(unittest.TestCase):
 
         self.assertEqual(check.status, "success")
         self.assertIn("ftp", check.details)
+        self.assertEqual(check.username, "ftp")
         first.connect.assert_called_once_with("192.0.2.10", 2121, timeout=10)
         first.login.assert_called_once_with("anonymous", "anonymous@")
         second.login.assert_called_once_with("ftp", "anonymous@")
@@ -61,6 +70,129 @@ class ServiceCheckTests(unittest.TestCase):
                 thread.join()
         self.assertEqual(check.status, "success")
         self.assertIn("anonymous", check.details)
+
+    def test_ftp_download_uses_successful_identity_and_reports_partial_failure(self) -> None:
+        with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
+            patch("scanpilot.service_checks.shutil.which", return_value="wget"),
+            patch("scanpilot.service_checks.subprocess.run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 8)
+            check = _ftp_download("2001:db8::1", 2121, "ftp", Path(temp), 15)
+            command = run.call_args.args[0]
+            self.assertIn("--ftp-user=ftp", command)
+            self.assertIn("--ftp-password=anonymous@", command)
+            self.assertIn("--level=0", command)
+            self.assertEqual(command[-1], "ftp://[2001:db8::1]:2121/")
+            self.assertTrue((Path(temp) / "ftp-2121").is_dir())
+        self.assertEqual(check.status, "error")
+        self.assertIn("incomplete", check.summary)
+        self.assertIn("ftp-2121-download.log", check.summary)
+
+    def test_ftp_download_skips_rejected_logins_and_reports_missing_wget(self) -> None:
+        result = ScanResult(
+            "192.0.2.10", Path("test"), (21,), (), (), (),
+            (DetectedService(21, "tcp", "ftp"),),
+        )
+        denied = ServiceCheck("FTP 21/tcp", "Checking anonymous login", "negative", "denied")
+        with (
+            patch("scanpilot.service_checks._ftp_check", return_value=denied),
+            patch("scanpilot.service_checks._ftp_download") as download,
+        ):
+            run_service_checks(result, 10, lambda *_: None, lambda _: None)
+            download.assert_not_called()
+        with patch("scanpilot.service_checks.shutil.which", return_value=None):
+            check = _ftp_download("192.0.2.10", 21, "anonymous", Path("test"), 10)
+        self.assertEqual(check.status, "error")
+        self.assertIn("wget not found", check.summary)
+
+    @unittest.skipUnless(shutil.which("wget"), "wget is required for this integration test")
+    def test_real_recursive_ftp_download(self) -> None:
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                directory = "/"
+                passive = None
+
+                def send(message):
+                    self.wfile.write((message + "\r\n").encode())
+                    self.wfile.flush()
+
+                send("220 Test FTP server")
+                try:
+                    while line := self.rfile.readline():
+                        command, _, arg = line.decode().strip().partition(" ")
+                        if command == "USER":
+                            send("331 Password required")
+                        elif command == "PASS":
+                            send("230 Login successful")
+                        elif command == "SYST":
+                            send("215 UNIX Type: L8")
+                        elif command == "PWD":
+                            send(f'257 "{directory}" is current directory')
+                        elif command == "TYPE":
+                            send("200 Type set")
+                        elif command == "CWD":
+                            directory = "/" if arg == "/" else "/" + arg.strip("/")
+                            send("250 Directory changed")
+                        elif command == "PASV":
+                            passive = socket.socket()
+                            passive.bind(("127.0.0.1", 0))
+                            passive.listen(1)
+                            port = passive.getsockname()[1]
+                            send(f"227 Entering Passive Mode (127,0,0,1,{port // 256},{port % 256})")
+                        elif command in {"LIST", "RETR"} and passive is not None:
+                            send("150 Opening data connection")
+                            connection, _ = passive.accept()
+                            with connection:
+                                if command == "LIST":
+                                    body = (
+                                        "drwxr-xr-x 1 ftp ftp 0 Jan 01 2024 nested\r\n"
+                                        "-rw-r--r-- 1 ftp ftp 3 Jan 01 2024 top.txt\r\n"
+                                        if directory == "/" else
+                                        "-rw-r--r-- 1 ftp ftp 4 Jan 01 2024 deep.txt\r\n"
+                                    )
+                                    connection.sendall(body.encode())
+                                else:
+                                    connection.sendall(b"top" if arg == "top.txt" else b"deep")
+                            passive.close()
+                            passive = None
+                            send("226 Transfer complete")
+                        elif command == "SIZE":
+                            send("213 3" if arg == "top.txt" else "213 4")
+                        elif command == "MDTM":
+                            send("550 No timestamp")
+                        elif command == "QUIT":
+                            send("221 Goodbye")
+                            break
+                        else:
+                            send("502 Not implemented")
+                finally:
+                    if passive is not None:
+                        passive.close()
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
+            Server(("127.0.0.1", 0), Handler) as server,
+        ):
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                result = ScanResult(
+                    "127.0.0.1", Path(temp), (port,), (), (), (),
+                    (DetectedService(port, "tcp", "ftp"),),
+                )
+                checks = run_service_checks(result, 5, lambda *_: None, lambda _: None)
+                self.assertEqual(checks[-1].status, "success", checks[-1].details)
+                self.assertEqual((Path(temp) / f"ftp-{port}" / "top.txt").read_text(), "top")
+                self.assertEqual((Path(temp) / f"ftp-{port}" / "nested" / "deep.txt").read_text(), "deep")
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_host_checks_are_deduplicated_and_other_services_skipped(self) -> None:
         services = (
@@ -150,6 +282,132 @@ class ServiceCheckTests(unittest.TestCase):
         self.assertIn("not found", missing.details)
         self.assertEqual(timed_out.status, "error")
         self.assertIn("timed out", timed_out.details)
+
+    def test_nfs_uses_export_owner_after_root_listing_fails_and_unmounts(self) -> None:
+        results = [
+            subprocess.CompletedProcess([], 1, "", "version unsupported"),
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 2, "", "Permission denied"),
+            subprocess.CompletedProcess([], 0, "1003 1003\n", ""),
+            subprocess.CompletedProcess([], 0, "notes.txt\nprivate\n", ""),
+            subprocess.CompletedProcess([], 0, "", ""),
+        ]
+        with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
+            patch("scanpilot.service_checks.sys.platform", "linux"),
+            patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+            patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+            patch("scanpilot.service_checks.tempfile.tempdir", temp),
+            patch("scanpilot.service_checks.os.chown", create=True),
+            patch("scanpilot.service_checks._nfs_command", side_effect=results) as run,
+            patch("scanpilot.service_checks._nfs_is_mounted", side_effect=[False, True, False]),
+        ):
+            check = _nfs_mount_check("192.0.2.10", "/share", 15)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+        self.assertEqual(check.status, "success")
+        self.assertIn("notes.txt, private (UID 1003, GID 1003; NFS 4.2)", check.summary)
+        self.assertIn("Permission denied", check.details)
+        self.assertIn("vers=4.2", run.call_args_list[1].args[0][4])
+        self.assertIn("ro,nosuid,nodev,noexec", run.call_args_list[0].args[0][4])
+        self.assertEqual(run.call_args_list[4].kwargs, {"uid": 1003, "gid": 1003})
+        self.assertEqual(run.call_args_list[-1].args[0][0], "umount")
+
+    def test_nfs_unmount_failure_reports_retained_mount(self) -> None:
+        results = [
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 0, "file.txt\n", ""),
+            subprocess.CompletedProcess([], 1, "", "busy"),
+        ]
+        with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
+            patch("scanpilot.service_checks.sys.platform", "linux"),
+            patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+            patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+            patch("scanpilot.service_checks.tempfile.tempdir", temp),
+            patch("scanpilot.service_checks._nfs_command", side_effect=results),
+            patch("scanpilot.service_checks._nfs_is_mounted", side_effect=[True, True]),
+        ):
+            check = _nfs_mount_check("192.0.2.10", "/share", 15)
+            self.assertEqual(len(list(Path(temp).iterdir())), 1)
+        self.assertEqual(check.status, "error")
+        self.assertIn("unmount failed, mount remains at", check.summary)
+        self.assertIn("busy", check.details)
+
+    def test_nfs_timeout_checks_for_and_cleans_up_an_active_mount(self) -> None:
+        with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
+            patch("scanpilot.service_checks.sys.platform", "linux"),
+            patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+            patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+            patch("scanpilot.service_checks.tempfile.tempdir", temp),
+            patch("scanpilot.service_checks._nfs_command", side_effect=[
+                subprocess.TimeoutExpired("mount", 15),
+                subprocess.CompletedProcess([], 0, "", ""),
+            ]) as run,
+            patch("scanpilot.service_checks._nfs_is_mounted", side_effect=[True, False]),
+        ):
+            check = _nfs_mount_check("192.0.2.10", "/share", 15)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+        self.assertEqual(check.status, "error")
+        self.assertIn("timed out", check.details)
+        self.assertEqual(run.call_args_list[-1].args[0][0], "umount")
+
+    @unittest.skipUnless(os.name == "posix", "process groups require POSIX")
+    def test_nfs_command_terminates_timed_out_process(self) -> None:
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _nfs_command([sys.executable, "-c", "import time; time.sleep(10)"], 1)
+
+    def test_nfs_listing_failure_does_not_claim_root_squash_or_success(self) -> None:
+        results = [
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 2, "", "Permission denied"),
+            subprocess.CompletedProcess([], 0, "0 0\n", ""),
+            subprocess.CompletedProcess([], 0, "", ""),
+        ]
+        with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
+            patch("scanpilot.service_checks.sys.platform", "linux"),
+            patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+            patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+            patch("scanpilot.service_checks.tempfile.tempdir", temp),
+            patch("scanpilot.service_checks._nfs_command", side_effect=results) as run,
+            patch("scanpilot.service_checks._nfs_is_mounted", side_effect=[True, False]),
+        ):
+            check = _nfs_mount_check("192.0.2.10", "/share", 15)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+        self.assertEqual(check.status, "error")
+        self.assertIn("listing failed (root)", check.summary)
+        self.assertEqual(run.call_count, 4)
+
+    def test_nfs_checks_each_export_only_once_and_skips_empty_list(self) -> None:
+        services = (DetectedService(2049, "tcp", "nfs"), DetectedService(20048, "tcp", "mountd"))
+        result = ScanResult("192.0.2.10", Path("test"), (), (), (), (), services)
+        with (
+            patch("scanpilot.service_checks._command_check") as showmount,
+            patch("scanpilot.service_checks._nfs_mount_check") as inspect,
+        ):
+            showmount.return_value = ServiceCheck(
+                "NFS", "Listing exports", "success", "Export list for host:\n/one *\n/two *"
+            )
+            inspect.side_effect = lambda target, path, timeout: ServiceCheck(
+                "NFS mount", f"Inspecting {path}", "success", "files", f"{path}: empty"
+            )
+            checks = run_service_checks(result, 10, lambda *_: None, lambda _: None)
+            self.assertEqual(inspect.call_count, 2)
+            self.assertEqual(len(checks), 3)
+            inspect.reset_mock()
+            showmount.return_value = ServiceCheck("NFS", "Listing exports", "success", "Export list for host:")
+            run_service_checks(result, 10, lambda *_: None, lambda _: None)
+            inspect.assert_not_called()
+
+    def test_nfs_requires_root(self) -> None:
+        with (
+            patch("scanpilot.service_checks.sys.platform", "linux"),
+            patch("scanpilot.service_checks.os.geteuid", return_value=1000, create=True),
+        ):
+            check = _nfs_mount_check("192.0.2.10", "/share", 15)
+        self.assertEqual(check.status, "error")
+        self.assertIn("root privileges", check.summary)
 
 
 if __name__ == "__main__":

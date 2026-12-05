@@ -2,7 +2,7 @@ import re
 from typing import Literal
 
 from .scanner import DetectedService
-from .service_checks import ServiceCheck
+from .service_checks import ServiceCheck, _nfs_exports
 
 Status = Literal["success", "negative", "skipped", "error"]
 
@@ -47,16 +47,11 @@ def _whatweb_summary(output: str) -> str | None:
 
 
 def _nfs_summary(output: str) -> str | None:
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-    if not lines or not re.match(r"^Export list for .+:$", lines[0], re.IGNORECASE):
+    exports = _nfs_exports(output)
+    if exports is None:
         return None
-    exports = []
-    for line in lines[1:]:
-        fields = line.split(maxsplit=1)
-        if not fields[0].startswith("/"):
-            return None
-        exports.append(f"{fields[0]} ({fields[1]})" if len(fields) == 2 else fields[0])
-    return f"Exports: {', '.join(exports)}" if exports else "No exports listed"
+    entries = [f"{path} ({clients})" if clients else path for path, clients in exports]
+    return f"Exports: {', '.join(entries)}" if entries else "No exports listed"
 
 
 def _rpc_summary(output: str, service: DetectedService) -> str | None:
@@ -139,6 +134,12 @@ def summarize_service(
     if check.status != "success":
         lines = [line.strip() for line in check.details.splitlines() if line.strip()]
         return check.status, "; ".join(lines[:2]) or "No details; see evidence"
+    if name == "ftp":
+        download = next(
+            (item for item in checks if item.service == f"FTP download {service.port}/tcp"), None
+        )
+        if download is not None:
+            return download.status, f"{check.details} {download.summary or download.details}"
     if name.startswith("http"):
         summary = _whatweb_summary(check.details)
     elif name == "nfs" or host_exports:
@@ -153,6 +154,12 @@ def summarize_service(
         return check.status, check.details
     if summary is None:
         return "error", "Could not interpret tool output; see service-checks.txt"
+    if name == "nfs" or host_exports:
+        mount_checks = [item for item in checks if item.service == "NFS mount"]
+        if mount_checks:
+            summary += "; " + "; ".join(item.summary or item.details for item in mount_checks)
+            if any(item.status == "error" for item in mount_checks):
+                return "error", summary
     if host_exports:
         summary = f"Host {summary[:1].lower()}{summary[1:]}"
     return "success", summary

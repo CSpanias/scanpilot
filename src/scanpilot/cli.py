@@ -109,6 +109,7 @@ def _print_result(result: ScanResult, console: Console) -> None:
         table.add_row("UDP open", udp)
         table.add_row("UDP open|filtered (ambiguous)", ambiguous)
     table.add_row("Evidence", Text(str(result.directory)))
+    console.print()
     console.print(table)
 
 
@@ -139,8 +140,10 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     console.print(Text(f"ScanPilot {__version__}", style="bold cyan"))
+    console.print()
     console.print(Text.assemble(("[*]", "cyan"), f" {len(targets)} target(s)"))
     console.print(Text.assemble(("[*]", "cyan"), f" Evidence directory: {run_directory}"))
+    console.print()
     failures = 0
     with Progress(
         SpinnerColumn(),
@@ -178,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
                 progress.advance(task)
 
     style = "yellow" if failures else "green"
+    console.print()
     console.print(
         Text.assemble(
             ("[+]" if not failures else "[!]", style),

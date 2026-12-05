@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from rich.console import Console
 
+from scanpilot import __version__
 from scanpilot.cli import _new_run_directory, main
 from scanpilot.scanner import ScanError, ScanResult
 
@@ -55,6 +56,12 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertIn("TCP open", stdout.getvalue())
         self.assertIn("22", stdout.getvalue())
         self.assertIn("1 completed, 0 failed", stdout.getvalue())
+        self.assertIn(f"ScanPilot {__version__}\n\n[*] 1 target(s)", stdout.getvalue())
+        self.assertRegex(
+            stdout.getvalue(), r"Evidence directory:[\s\S]*?\n\n\[\*\] 192\.0\.2\.10:"
+        )
+        self.assertIn("full TCP port scan\n\n", stdout.getvalue())
+        self.assertIn("\n\n[+] Finished:", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 
     def test_failure_is_reported_on_stderr_and_returns_nonzero(self) -> None:

@@ -106,7 +106,7 @@ class ConsoleOutputTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertRegex(run_directories[0], r"^192\.0\.2\.10_\d{8}-\d{6}$")
-        self.assertIn("192.0.2.10: full TCP port scan", stdout.getvalue())
+        self.assertIn("192.0.2.10: Full TCP port scan", stdout.getvalue())
         self.assertIn("TCP open", stdout.getvalue())
         self.assertIn("22", stdout.getvalue())
         self.assertIn("1 completed, 0 failed", stdout.getvalue())
@@ -114,9 +114,48 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertRegex(
             stdout.getvalue(), r"Evidence directory:[\s\S]*?\n\n\[\*\] 192\.0\.2\.10:"
         )
-        self.assertIn("full TCP port scan\n\n", stdout.getvalue())
+        self.assertIn("Full TCP port scan\n\n", stdout.getvalue())
         self.assertIn("\n\n[+] Finished:", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
+
+    def test_udp_warning_follows_heading(self) -> None:
+        output = io.StringIO()
+
+        def fake_scan(*, target, directory, on_phase, **kwargs):
+            for phase in (
+                "full TCP port scan",
+                "TCP service detection",
+                "top 100 UDP port scan",
+                "UDP service detection",
+            ):
+                on_phase(phase)
+            return ScanResult(target, directory, (), (), ())
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.cli.os") as platform,
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                contextlib.redirect_stdout(output),
+                contextlib.redirect_stderr(output),
+            ):
+                platform.name = "posix"
+                code = main(["192.0.2.10", "--udp", "--output-dir", temp_dir])
+
+        self.assertEqual(code, 0)
+        self.assertTrue(
+            output.getvalue().startswith(
+                f"ScanPilot {__version__}\n\n[!] UDP scanning may require"
+            )
+        )
+        self.assertRegex(output.getvalue(), r"scanpilot\.log\.\n\n\[\*\] 1 target\(s\)")
+        for phase in (
+            "Full TCP port scan",
+            "TCP service detection",
+            "Top 100 UDP port scan",
+            "UDP service detection",
+        ):
+            self.assertIn(f"192.0.2.10: {phase}", output.getvalue())
 
     def test_failure_is_reported_on_stderr_and_returns_nonzero(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -155,8 +194,8 @@ class ConsoleOutputTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertRegex(run_directories[0], r"^targets\.txt_\d{8}-\d{6}$")
-        self.assertIn("192.0.2.10: full TCP port scan", stdout.getvalue())
-        self.assertIn("192.0.2.11: full TCP port scan", stdout.getvalue())
+        self.assertIn("192.0.2.10: Full TCP port scan", stdout.getvalue())
+        self.assertIn("192.0.2.11: Full TCP port scan", stdout.getvalue())
         self.assertIn("2 completed, 0 failed", stdout.getvalue())
 
     def test_interactive_terminal_renders_target_progress(self) -> None:
@@ -178,7 +217,7 @@ class ConsoleOutputTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertIn("Targets", stdout.getvalue())
-        self.assertIn("192.0.2.10: full TCP port scan", stdout.getvalue())
+        self.assertIn("192.0.2.10: Full TCP port scan", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 
 

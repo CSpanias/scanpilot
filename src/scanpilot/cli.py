@@ -275,6 +275,8 @@ def main(argv: list[str] | None = None) -> int:
         errors.print(Text.assemble(("[-]", "red"), f" {exc}"))
         return 2
 
+    console.print(Text(f"ScanPilot {__version__}", style="bold cyan"))
+    console.print()
     if args.udp and os.name != "nt":
         errors.print(
             Text.assemble(
@@ -283,9 +285,7 @@ def main(argv: list[str] | None = None) -> int:
                 "Nmap errors will be recorded in each target's scanpilot.log.",
             )
         )
-
-    console.print(Text(f"ScanPilot {__version__}", style="bold cyan"))
-    console.print()
+        console.print()
     console.print(Text.assemble(("[*]", "cyan"), f" {len(targets)} target(s)"))
     console.print(Text.assemble(("[*]", "cyan"), f" Evidence directory: {run_directory}"))
     console.print()
@@ -304,7 +304,8 @@ def main(argv: list[str] | None = None) -> int:
         task = progress.add_task("Targets", total=len(targets))
 
         def announce(target: str, phase: str) -> None:
-            console.print(Text.assemble(("[*]", "cyan"), f" {target}: {phase}"))
+            label = phase[:1].upper() + phase[1:]
+            console.print(Text.assemble(("[*]", "cyan"), f" {target}: {label}"))
 
         futures = {
             executor.submit(

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 
 from rich.console import Console
 from rich.progress import (
@@ -17,11 +17,11 @@ from rich.progress import (
     TextColumn,
     TimeElapsedColumn,
 )
-from rich.table import Table
 from rich.text import Text
 
 from . import __version__
 from .scanner import (
+    DetectedService,
     ScanError,
     ScanResult,
     WebService,
@@ -29,7 +29,8 @@ from .scanner import (
     scan_target,
     target_directory_name,
 )
-from .service_checks import ServiceCheck, run_service_checks
+from .reporting import summarize_service
+from .service_checks import run_service_checks
 from .targets import TargetError, load_targets, validate_target
 
 
@@ -114,66 +115,92 @@ def _scan_one(
 
 
 def _print_result(result: ScanResult, console: Console) -> None:
-    tcp = ", ".join(map(str, result.tcp_open)) or "none"
-    udp = ", ".join(map(str, result.udp_open)) or "none"
-    ambiguous = ", ".join(map(str, result.udp_ambiguous)) or "none"
-    table = Table(title=Text(result.target, style="bold cyan"), title_justify="left")
-    table.add_column("Result", style="cyan")
-    table.add_column("Details")
-    table.add_row("TCP open", tcp)
-    if result.udp_open or result.udp_ambiguous or (result.directory / "udp-ports.xml").exists():
-        table.add_row("UDP open", udp)
-        table.add_row("UDP open|filtered (ambiguous)", ambiguous)
-    if result.web_services:
-        table.add_row(
-            "Web services",
-            Text("\n".join(_web_url(result.target, service) for service in result.web_services)),
-        )
-    table.add_row("Evidence", Text(str(result.directory)))
     console.print()
-    console.print(table)
+    console.print(Text(result.target, style="bold cyan"))
+    console.print(Text.assemble(("[*]", "cyan"), f" Evidence: {result.directory}"))
 
 
-def _print_checks(result: ScanResult, timeout: int, console: Console, errors: Console) -> int:
-    if not result.services:
-        return 0
+def _print_checks(
+    result: ScanResult,
+    timeout: int,
+    console: Console,
+    errors: Console,
+    on_start: Callable[[str, str], None],
+) -> int:
     console.print()
-
-    def announce(service: str, action: str) -> None:
-        console.print(Text.assemble(("[*]", "cyan"), f" {result.target} {service}: {action}"))
-
-    def display(check: ServiceCheck) -> None:
-        symbol, style = {
-            "success": ("[+]", "green"),
-            "negative": ("[!]", "yellow"),
-            "skipped": ("[!]", "yellow"),
-            "error": ("[-]", "red"),
-        }[check.status]
-        details = "".join(
-            char if char in "\n\t" or char.isprintable() else f"\\x{ord(char):02x}"
-            for char in check.details
-        )
-        destination = errors if check.status == "error" else console
-        destination.print(Text.assemble(
-            (symbol, style), f" {result.target} {check.service}: {details}"
-        ))
-
-    checks = run_service_checks(result, min(timeout, 15), announce, display)
-    if not checks:
-        return 0
+    checks = run_service_checks(result, min(timeout, 15), on_start, lambda _: None)
     failures = sum(check.status == "error" for check in checks)
-    evidence = result.directory / "service-checks.txt"
-    try:
-        evidence.write_text(
-            "\n\n".join(
-                f"{check.service}: {check.action} [{check.status}]\n{check.details}"
-                for check in checks
-            ) + "\n",
-            encoding="utf-8",
+    if checks:
+        evidence = result.directory / "service-checks.txt"
+        try:
+            evidence.write_text(
+                "\n\n".join(
+                    f"{check.service}: {check.action} [{check.status}]\n{check.details}"
+                    for check in checks
+                ) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            errors.print(Text.assemble(("[-]", "red"), f" Cannot write {evidence}: {exc}"))
+            failures += 1
+
+    detected = {(service.port, service.protocol): service for service in result.services}
+    parse_errors: set[str] = set()
+    ports: list[tuple[int, Literal["tcp", "udp"]]] = [(port, "tcp") for port in result.tcp_open] + [
+        (port, "udp") for port in result.udp_open
+    ]
+    nfs_detected = any(service.name == "nfs" for service in result.services)
+    mountd_exports_shown = False
+    for port, protocol in ports:
+        service = detected.get((port, protocol), DetectedService(port, protocol, "unknown"))
+        status, details = summarize_service(service, checks)
+        if (
+            service.name == "mountd"
+            and not nfs_detected
+            and not mountd_exports_shown
+            and any(check.service == "RPC" for check in checks)
+        ):
+            host_status, host_details = summarize_service(
+                DetectedService(port, protocol, "nfs"), checks
+            )
+            if host_status != "skipped":
+                details += f"; host {host_details}"
+                mountd_exports_shown = True
+                if host_status == "error":
+                    status = "error"
+                    if host_details.startswith("Could not interpret tool output"):
+                        parse_errors.add("NFS")
+        if status == "error" and details.startswith("Could not interpret tool output"):
+            if service.name == "nfs" or (
+                service.name == "mountd" and not any(check.service == "RPC" for check in checks)
+            ):
+                key = "NFS"
+            elif service.name in {"rpcbind", "nlockmgr", "mountd"}:
+                key = "RPC"
+            else:
+                key = f"{service.name} {port}/{protocol}"
+            parse_errors.add(key)
+        details = "".join(
+            char if char.isprintable() else f"\\x{ord(char):02x}" for char in details
         )
-    except OSError as exc:
-        errors.print(Text.assemble(("[-]", "red"), f" Cannot write {evidence}: {exc}"))
-        failures += 1
+        symbol, style = ("✔", "green") if status in {"success", "negative"} else ("!", "yellow")
+        destination = errors if status == "error" else console
+        port_label = f"{port}/{protocol}"
+        destination.print(Text.assemble(
+            (symbol, style), f" {port_label:<11} {service.name:<12} {details}"
+        ))
+    for port in result.udp_ambiguous:
+        port_label = f"{port}/udp"
+        console.print(Text.assemble(
+            ("!", "yellow"), f" {port_label:<11} {'unknown':<12} open|filtered (ambiguous)"
+        ))
+    if not ports and not result.udp_ambiguous:
+        console.print(Text("No confirmed open ports.", style="dim"))
+    elif not result.tcp_open:
+        console.print(Text("No confirmed open TCP ports.", style="dim"))
+    if (result.directory / "udp-ports.xml").exists() and not result.udp_open:
+        console.print(Text("No confirmed open UDP ports.", style="dim"))
+    failures += len(parse_errors)
     return failures
 
 
@@ -297,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     completed_results: list[ScanResult] = []
     with Progress(
         SpinnerColumn(),
-        TextColumn("[cyan]Targets"),
+        TextColumn("{task.description}", style="cyan", markup=False),
         BarColumn(),
         MofNCompleteColumn(),
         TimeElapsedColumn(),
@@ -327,7 +354,11 @@ def main(argv: list[str] | None = None) -> int:
                 result = future.result()
                 completed_results.append(result)
                 _print_result(result, console)
-                check_failures += _print_checks(result, args.timeout, console, errors)
+                check_failures += _print_checks(
+                    result, args.timeout, console, errors,
+                    lambda service, action: progress.update(task, description=f"{target}: {action}"),
+                )
+                progress.update(task, description="Targets")
             except ScanError as exc:
                 failures += 1
                 errors.print(Text.assemble(("[-]", "red"), f" {target}: {exc}"))

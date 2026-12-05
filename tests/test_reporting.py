@@ -1,0 +1,174 @@
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from rich.console import Console
+
+from scanpilot.cli import _print_checks, _print_result
+from scanpilot.reporting import summarize_service
+from scanpilot.scanner import DetectedService, ScanResult
+from scanpilot.service_checks import ServiceCheck
+
+
+class ServiceOutputTests(unittest.TestCase):
+    def test_user_sample_renders_concise_per_port_results_and_keeps_raw_evidence(self) -> None:
+        services = (
+            DetectedService(21, "tcp", "ftp"),
+            DetectedService(22, "tcp", "ssh"),
+            DetectedService(80, "tcp", "http"),
+            DetectedService(111, "tcp", "rpcbind"),
+            DetectedService(2049, "tcp", "nfs"),
+            DetectedService(34341, "tcp", "nlockmgr"),
+            DetectedService(34794, "tcp", "mountd"),
+        )
+        whatweb = (
+            "Technology fingerprint:\nhttp://10.129.159.221:80 [200 OK] "
+            "Apache[2.4.18], Cookies[PHPSESSID], Country[RESERVED][ZZ], HTML5, "
+            "HTTPServer[Ubuntu Linux][Apache/2.4.18 (Ubuntu)], IP[10.129.159.221], Title[Home]"
+        )
+        rpc = (
+            "program vers proto   port  service\n"
+            "100000 4 tcp 111 portmapper\n"
+            "100000 3 tcp 111 portmapper\n"
+            "100005 1 tcp 34794 mountd\n"
+            "100003 2 tcp 2049 nfs\n"
+            "100021 1 tcp 34341 nlockmgr\n"
+            "100021 3 tcp 34341 nlockmgr\n"
+            "100021 4 tcp 34341 nlockmgr"
+        )
+        checks = (
+            ServiceCheck("FTP 21/tcp", "Checking anonymous login", "negative",
+                         "anonymous: 530 Login incorrect.\nftp: 530 Login incorrect."),
+            ServiceCheck("SSH 22/tcp", "Login", "skipped", "Credentials required; see Nmap output."),
+            ServiceCheck("HTTP 80/tcp", "Identifying web technologies", "success", whatweb),
+            ServiceCheck("RPC", "Listing registered RPC services", "success", rpc),
+            ServiceCheck("NFS", "Listing exports", "success",
+                         "Export list for 10.129.159.221:\n/mnt/share *"),
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            directory = Path(temp_dir)
+            result = ScanResult(
+                "10.129.159.221", directory, tuple(service.port for service in services),
+                (), (), (), services,
+            )
+            console, errors = Console(file=stdout, width=200), Console(file=stderr, width=200)
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                _print_result(result, console)
+                failures = _print_checks(result, 15, console, errors, lambda *_: None)
+            evidence = (directory / "service-checks.txt").read_text(encoding="utf-8")
+
+        text = stdout.getvalue()
+        self.assertEqual(failures, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertIn(f"{'21/tcp':<11} {'ftp':<12} Anonymous login rejected (anonymous, ftp)", text)
+        self.assertIn(f"{'22/tcp':<11} {'ssh':<12} Credentials required", text)
+        self.assertIn(f"{'80/tcp':<11} {'http':<12} Apache: 2.4.18; HTML5; HTTPServer:", text)
+        self.assertIn(f"{'111/tcp':<11} {'rpcbind':<12} RPC services: portmapper, mountd, nfs, nlockmgr", text)
+        self.assertIn(f"{'2049/tcp':<11} {'nfs':<12} Exports: /mnt/share (*)", text)
+        self.assertIn(f"{'34341/tcp':<11} {'nlockmgr':<12} RPC versions: 1, 3, 4", text)
+        self.assertIn(f"{'34794/tcp':<11} {'mountd':<12} RPC versions: 1", text)
+        self.assertNotIn("Country[RESERVED]", text)
+        self.assertNotIn("100000 4 tcp 111", text)
+        self.assertNotIn("530 Login incorrect", text)
+        self.assertIn(whatweb, evidence)
+        self.assertIn(rpc, evidence)
+
+    def test_udp_ambiguous_and_unknown_open_ports_remain_visible(self) -> None:
+        output = io.StringIO()
+        result = ScanResult("192.0.2.10", Path("test"), (1234,), (), (161,), (), ())
+        failures = _print_checks(result, 10, Console(file=output), Console(file=io.StringIO()), lambda *_: None)
+        self.assertEqual(failures, 0)
+        self.assertIn(f"{'1234/tcp':<11} unknown", output.getvalue())
+        self.assertIn(f"{'161/udp':<11} unknown", output.getvalue())
+        self.assertIn("open|filtered (ambiguous)", output.getvalue())
+
+    def test_mountd_only_shows_host_export_check_errors(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        services = (DetectedService(111, "tcp", "rpcbind"), DetectedService(20048, "tcp", "mountd"))
+        checks = (
+            ServiceCheck("RPC", "Listing registered RPC services", "success",
+                         "program vers proto port service\n100005 3 tcp 20048 mountd"),
+            ServiceCheck("NFS", "Listing exports", "error", "showmount not found on PATH."),
+        )
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("192.0.2.10", Path(temp_dir), (111, 20048), (), (), (), services)
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                failures = _print_checks(
+                    result, 15, Console(file=stdout), Console(file=stderr), lambda *_: None
+                )
+        self.assertEqual(failures, 1)
+        self.assertIn("20048/tcp", stderr.getvalue())
+        self.assertIn("showmount not found", stderr.getvalue())
+
+    def test_unparseable_output_is_not_reported_as_success(self) -> None:
+        check = ServiceCheck("HTTP 80/tcp", "Identifying web technologies", "success", "unexpected")
+        status, message = summarize_service(DetectedService(80, "tcp", "http"), (check,))
+        self.assertEqual(status, "error")
+        self.assertIn("service-checks.txt", message)
+
+    def test_rpc_entries_without_service_names_are_retained(self) -> None:
+        rpc = ServiceCheck("RPC", "Listing registered RPC services", "success",
+                           "program vers proto port service\n100000 2 tcp 111 portmapper\n"
+                           "123456 1 tcp 9876")
+        status, message = summarize_service(DetectedService(111, "tcp", "rpcbind"), (rpc,))
+        self.assertEqual(status, "success")
+        self.assertIn("program 123456", message)
+
+    def test_no_exports_and_host_level_mountd_preserve_path_case(self) -> None:
+        service = DetectedService(20048, "tcp", "mountd")
+        empty = ServiceCheck("NFS", "Listing exports", "success", "Export list for host:")
+        self.assertEqual(summarize_service(service, (empty,)), ("success", "Host no exports listed"))
+        with_export = ServiceCheck("NFS", "Listing exports", "success", "Export list for host:\n/Share *")
+        self.assertEqual(summarize_service(service, (with_export,)), ("success", "Host exports: /Share (*)"))
+        malformed = ServiceCheck("NFS", "Listing exports", "success", "Export list for host:\nWarning: failed")
+        self.assertEqual(summarize_service(service, (malformed,))[0], "error")
+
+    def test_ftps_skip_and_empty_smb_share_list_are_not_misreported(self) -> None:
+        ftps = ServiceCheck("FTP 990/tcp", "Checking anonymous login", "skipped",
+                            "FTPS requires a TLS-capable client.")
+        self.assertEqual(
+            summarize_service(DetectedService(990, "tcp", "ftps", True), (ftps,)),
+            ("skipped", "FTPS requires a TLS-capable client."),
+        )
+        smb = ServiceCheck(
+            "MICROSOFT-DS 445/tcp", "Listing anonymous SMB shares", "success",
+            "Sharename       Type      Comment\n---------       ----      -------\n\n"
+            "Reconnecting with SMB1 for workgroup listing.",
+        )
+        self.assertEqual(
+            summarize_service(DetectedService(445, "tcp", "microsoft-ds"), (smb,)),
+            ("success", "No shares listed"),
+        )
+
+    def test_whatweb_values_with_commas_and_dns_and_smb_results(self) -> None:
+        web = ServiceCheck(
+            "HTTPS 443/tcp", "Identifying web technologies", "success",
+            "Technology fingerprint:\nhttps://host:443 [200 OK] Framework[one,two], HTML5, IP[192.0.2.10]",
+        )
+        self.assertEqual(
+            summarize_service(DetectedService(443, "tcp", "https"), (web,)),
+            ("success", "Framework: one,two; HTML5"),
+        )
+        dns = ServiceCheck("DOMAIN 53/udp", "Querying root SOA", "success",
+                           ";; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 1")
+        self.assertEqual(
+            summarize_service(DetectedService(53, "udp", "domain"), (dns,)),
+            ("success", "No SOA answer (REFUSED)"),
+        )
+        smb = ServiceCheck(
+            "MICROSOFT-DS 445/tcp", "Listing anonymous SMB shares", "success",
+            "\tSharename       Type      Comment\n\t---------       ----      -------\n"
+            "\tpublic          Disk      Shared files\n\tIPC$            IPC       IPC Service\n\n"
+            "SMB1 disabled -- no workgroup available",
+        )
+        self.assertEqual(
+            summarize_service(DetectedService(445, "tcp", "microsoft-ds"), (smb,)),
+            ("success", "Shares: public (Disk), IPC$ (IPC)"),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

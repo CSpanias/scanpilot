@@ -65,11 +65,18 @@ def _get_targets(args: argparse.Namespace) -> list[str]:
     return load_targets(args.targets_file)
 
 
-def _new_run_directory(base: Path) -> Path:
-    timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    run_directory = base / f"scanpilot-{timestamp}"
-    run_directory.mkdir(parents=True, exist_ok=False)
-    return run_directory
+def _new_run_directory(base: Path, label: str) -> Path:
+    timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    name = f"{target_directory_name(label)}_{timestamp}"
+    base.mkdir(parents=True, exist_ok=True)
+    suffix = 1
+    while True:
+        run_directory = base / (name if suffix == 1 else f"{name}_{suffix}")
+        try:
+            run_directory.mkdir(exist_ok=False)
+            return run_directory
+        except FileExistsError:
+            suffix += 1
 
 
 def _scan_one(
@@ -116,7 +123,8 @@ def main(argv: list[str] | None = None) -> int:
         if nmap_path is None:
             raise ScanError(f"Nmap executable not found: {args.nmap}")
         args.nmap = nmap_path
-        run_directory = _new_run_directory(args.output_dir)
+        label = targets[0] if args.target is not None else args.targets_file.name
+        run_directory = _new_run_directory(args.output_dir, label)
     except (TargetError, ScanError, OSError, ValueError) as exc:
         errors.print(Text.assemble(("[-]", "red"), f" {exc}"))
         return 2

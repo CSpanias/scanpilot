@@ -1,4 +1,5 @@
 import contextlib
+import datetime as dt
 import io
 import tempfile
 import unittest
@@ -7,11 +8,28 @@ from unittest.mock import patch
 
 from rich.console import Console
 
-from scanpilot.cli import main
+from scanpilot.cli import _new_run_directory, main
 from scanpilot.scanner import ScanError, ScanResult
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_run_directory_names_and_collision_handling(self) -> None:
+        now = dt.datetime(2026, 12, 5, 15, 33, 19, 358201, tzinfo=dt.timezone.utc)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with patch("scanpilot.cli.dt.datetime") as clock:
+                clock.now.return_value = now
+                base = Path(temp_dir)
+                first = _new_run_directory(base, "192.0.2.10")
+                second = _new_run_directory(base, "192.0.2.10")
+                third = _new_run_directory(base, "targets.txt")
+                ipv6 = _new_run_directory(base, "2001:db8::1")
+
+            self.assertEqual(first.name, "192.0.2.10_20261205-153319")
+            self.assertEqual(second.name, "192.0.2.10_20261205-153319_2")
+            self.assertEqual(third.name, "targets.txt_20261205-153319")
+            self.assertEqual(ipv6.name, "2001_db8__1_20261205-153319")
+            self.assertTrue(all(path.is_dir() for path in (first, second, third, ipv6)))
+
     def test_redirected_output_shows_phase_results_and_summary(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
 
@@ -27,8 +45,12 @@ class ConsoleOutputTests(unittest.TestCase):
                 contextlib.redirect_stderr(stderr),
             ):
                 code = main(["192.0.2.10", "--output-dir", temp_dir])
+            run_directories = [
+                path.name for path in Path(temp_dir).iterdir() if path.is_dir()
+            ]
 
         self.assertEqual(code, 0)
+        self.assertRegex(run_directories[0], r"^192\.0\.2\.10_\d{8}-\d{6}$")
         self.assertIn("192.0.2.10: full TCP port scan", stdout.getvalue())
         self.assertIn("TCP open", stdout.getvalue())
         self.assertIn("22", stdout.getvalue())
@@ -66,8 +88,12 @@ class ConsoleOutputTests(unittest.TestCase):
                 contextlib.redirect_stdout(stdout),
             ):
                 code = main(["-iL", str(target_file), "--jobs", "2", "--output-dir", temp_dir])
+            run_directories = [
+                path.name for path in Path(temp_dir).iterdir() if path.is_dir()
+            ]
 
         self.assertEqual(code, 0)
+        self.assertRegex(run_directories[0], r"^targets\.txt_\d{8}-\d{6}$")
         self.assertIn("192.0.2.10: full TCP port scan", stdout.getvalue())
         self.assertIn("192.0.2.11: full TCP port scan", stdout.getvalue())
         self.assertIn("2 completed, 0 failed", stdout.getvalue())

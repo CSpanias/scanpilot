@@ -64,11 +64,11 @@ For each target, ScanPilot:
 
 The terminal shows per-target scan phases and results, with an overall progress bar in interactive terminals. Nmap command output is saved to a per-target log; process failures and timeouts are surfaced in the console. ScanPilot does not use Nmap's default scripts, `-A`, vulnerability scripts, exploit code or credential guessing.
 
-Each run creates a timestamped output folder:
+Each run creates a folder named after the target or input filename, followed by a UTC timestamp to the nearest second. Runs with the same name and timestamp get a numeric suffix to avoid overwriting evidence.
 
 ```text
 scans/
-└── scanpilot-<UTC timestamp>/
+└── 192.0.2.10_20261205-153319/
     └── <target>/
         ├── tcp-ports.nmap
         ├── tcp-ports.gnmap
@@ -78,6 +78,8 @@ scans/
         ├── tcp-services.xml
         └── scanpilot.log
 ```
+
+For an input list named `targets.txt`, the run folder is named like `targets.txt_20261205-153319`.
 
 UDP output files are added when UDP scanning is enabled; service-detection files are produced only when open ports are found.
 

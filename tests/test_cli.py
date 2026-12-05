@@ -10,11 +10,56 @@ from rich.console import Console
 
 from scanpilot import __version__
 from scanpilot.cli import _new_run_directory, main
-from scanpilot.scanner import DetectedService, ScanError, ScanResult
+from scanpilot.scanner import DetectedService, HostDiscovery, ScanError, ScanResult
 from scanpilot.service_checks import ServiceCheck
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_discovery_results_are_shown_before_port_scan(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+
+        def fake_scan(*, target, directory, on_phase, on_discovery, **kwargs):
+            on_phase("host discovery")
+            on_discovery(HostDiscovery(False))
+            on_phase("full TCP port scan")
+            on_discovery(HostDiscovery(True, "closed TCP ports", "tcp-scan"))
+            return ScanResult(target, directory, (), (), ())
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = main(["192.0.2.10", "--output-dir", temp_dir])
+
+        self.assertEqual(code, 0)
+        self.assertIn("192.0.2.10: Host discovery", stdout.getvalue())
+        self.assertIn("192.0.2.10: No discovery response; scanning with -Pn anyway", stderr.getvalue())
+        self.assertIn("192.0.2.10: Full TCP port scan", stdout.getvalue())
+        self.assertIn("192.0.2.10: TCP scan received a response (closed TCP ports)", stdout.getvalue())
+
+    def test_discovery_failure_is_reported_and_scan_can_complete(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+
+        def fake_scan(*, target, directory, on_discovery, **kwargs):
+            on_discovery(HostDiscovery(False, "discovery timed out", error=True))
+            return ScanResult(target, directory, (), (), ())
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = main(["192.0.2.10", "--output-dir", temp_dir])
+        self.assertEqual(code, 1)
+        self.assertIn("Host discovery failed: discovery timed out", stderr.getvalue())
+        self.assertRegex(stderr.getvalue(), r"scanning with -Pn\s+anyway")
+        self.assertIn("1 completed, 0 failed. Discovery errors: 1.", stdout.getvalue())
+
     def test_detected_services_render_and_save_check_results(self) -> None:
         stdout = io.StringIO()
 
@@ -175,7 +220,8 @@ class ConsoleOutputTests(unittest.TestCase):
     def test_multiple_targets_show_their_own_phases(self) -> None:
         stdout = io.StringIO()
 
-        def fake_scan(*, target, directory, on_phase, **kwargs):
+        def fake_scan(*, target, directory, on_phase, on_discovery, **kwargs):
+            on_discovery(HostDiscovery(True, "syn-ack"))
             on_phase("full TCP port scan")
             return ScanResult(target, directory, (), (), ())
 
@@ -196,6 +242,8 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertRegex(run_directories[0], r"^targets\.txt_\d{8}-\d{6}$")
         self.assertIn("192.0.2.10: Full TCP port scan", stdout.getvalue())
         self.assertIn("192.0.2.11: Full TCP port scan", stdout.getvalue())
+        self.assertIn("192.0.2.10: Host discovery reports responsive (syn-ack)", stdout.getvalue())
+        self.assertIn("192.0.2.11: Host discovery reports responsive (syn-ack)", stdout.getvalue())
         self.assertIn("2 completed, 0 failed", stdout.getvalue())
 
     def test_interactive_terminal_renders_target_progress(self) -> None:

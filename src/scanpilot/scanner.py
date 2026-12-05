@@ -14,6 +14,14 @@ class ScanError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class HostDiscovery:
+    responsive: bool
+    reason: str | None = None
+    source: Literal["discovery", "tcp-scan"] = "discovery"
+    error: bool = False
+
+
+@dataclass(frozen=True)
 class WebService:
     port: int
     scheme: Literal["http", "https"]
@@ -60,6 +68,45 @@ def _no_dns_args(target: str) -> list[str]:
     return ["-n"]
 
 
+def _ipv6_args(target: str) -> list[str]:
+    try:
+        address = ipaddress.ip_address(target)
+    except ValueError:
+        return []
+    return ["-6"] if address.version == 6 else []
+
+
+def _read_host_discovery(xml_path: Path) -> HostDiscovery:
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise ScanError(f"Cannot read Nmap XML output {xml_path}: {exc}") from exc
+
+    counts = root.find("./runstats/hosts")
+    try:
+        if counts is None:
+            raise ValueError("missing host counts")
+        up = int(counts.attrib["up"])
+        down = int(counts.attrib["down"])
+        total = int(counts.attrib["total"])
+        if up < 0 or down < 0 or total < 1 or up + down != total:
+            raise ValueError("invalid host counts")
+    except (KeyError, ValueError) as exc:
+        raise ScanError(
+            f"Cannot determine host discovery result from {xml_path}: {exc}"
+        ) from exc
+
+    statuses = root.findall("./host/status")
+    responsive = [status for status in statuses if status.get("state") == "up"]
+    if up:
+        if len(responsive) != up:
+            raise ScanError(f"Inconsistent host discovery result in {xml_path}")
+        return HostDiscovery(True, responsive[0].get("reason"))
+    if responsive:
+        raise ScanError(f"Inconsistent host discovery result in {xml_path}")
+    return HostDiscovery(False)
+
+
 def _read_ports(xml_path: Path, protocol: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
     try:
         root = ET.parse(xml_path).getroot()
@@ -81,6 +128,27 @@ def _read_ports(xml_path: Path, protocol: str) -> tuple[tuple[int, ...], tuple[i
         elif state.get("state") == "open|filtered":
             ambiguous_ports.add(port_number)
     return tuple(sorted(open_ports)), tuple(sorted(ambiguous_ports))
+
+
+def _tcp_response_reason(xml_path: Path, open_ports: tuple[int, ...]) -> str | None:
+    if open_ports:
+        return f"TCP port {open_ports[0]} open"
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise ScanError(f"Cannot read Nmap XML output {xml_path}: {exc}") from exc
+    if root.find(".//port[@protocol='tcp']/state[@state='closed']") is not None:
+        return "closed TCP port"
+    for ports in root.findall(".//extraports[@state='closed']"):
+        try:
+            count = int(ports.attrib["count"])
+            if count < 0:
+                raise ValueError("negative count")
+            if count:
+                return "closed TCP ports"
+        except (KeyError, ValueError) as exc:
+            raise ScanError(f"Invalid closed port count in Nmap XML output {xml_path}") from exc
+    return None
 
 
 def _read_services(
@@ -136,7 +204,7 @@ def _run_nmap(
 ) -> None:
     if on_phase is not None:
         on_phase(phase)
-    command = [nmap, *args, "-oA", str(output_base), target]
+    command = [nmap, *_ipv6_args(target), *args, "-oA", str(output_base), target]
     with log_path.open("a", encoding="utf-8") as log:
         log.write(f"\n### {phase}\n$ {shlex.join(command)}\n")
         log.flush()
@@ -211,6 +279,7 @@ def scan_target(
     udp_top_ports: int,
     nmap: str = "nmap",
     on_phase: Callable[[str], None] | None = None,
+    on_discovery: Callable[[HostDiscovery], None] | None = None,
 ) -> ScanResult:
     nmap_path = shutil.which(nmap)
     if nmap_path is None:
@@ -218,6 +287,25 @@ def scan_target(
 
     directory.mkdir(parents=True, exist_ok=True)
     log_path = directory / "scanpilot.log"
+    try:
+        _run_nmap(
+            nmap=nmap_path,
+            args=["-sn", *_no_dns_args(target), "--reason", "--max-retries", "1"],
+            target=target,
+            output_base=directory / "host-discovery",
+            timeout=min(timeout, 30),
+            log_path=log_path,
+            phase="host discovery",
+            on_phase=on_phase,
+        )
+        discovery = _read_host_discovery(directory / "host-discovery.xml")
+    except ScanError as exc:
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(f"\nScanPilot: host discovery failed: {exc}; continuing with -Pn.\n")
+        discovery = HostDiscovery(False, str(exc), error=True)
+    if on_discovery is not None:
+        on_discovery(discovery)
+
     tcp_args = [
         "-sT",
         "-Pn",
@@ -239,6 +327,10 @@ def scan_target(
         on_phase=on_phase,
     )
     tcp_open, _ = _read_ports(directory / "tcp-ports.xml", "tcp")
+    if not discovery.responsive:
+        reason = _tcp_response_reason(directory / "tcp-ports.xml", tcp_open)
+        if reason and on_discovery is not None:
+            on_discovery(HostDiscovery(True, reason, "tcp-scan"))
     _service_scan(
         nmap=nmap_path,
         target=target,

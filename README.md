@@ -60,12 +60,13 @@ Keep the target list and assessment scope together. Use `--jobs 1` and a conserv
 
 For each target, ScanPilot:
 
-1. Runs a full TCP connect scan (`-sT -p-`) without relying on host-discovery probes (`-Pn`).
-2. Reads Nmap XML and runs default scripts and version detection (`-sC -sV`) only on TCP ports reported `open`.
-3. If `--udp` is enabled, scans the selected common UDP ports and runs `-sC -sV` only on UDP ports reported `open`.
-4. Reports `open|filtered` UDP ports separately as ambiguous, not confirmed open.
-5. Runs unauthenticated service checks and displays their results.
-6. After scanning, prompts to run ffuf for each HTTP or HTTPS service identified by Nmap.
+1. Checks host availability with Nmap host discovery (`-sn`). If no probe receives a response, warns and continues rather than assuming the host is down.
+2. Runs a full TCP connect scan (`-sT -p-`) with `-Pn`, including when discovery receives no response. Open or closed TCP ports provide a later response indication.
+3. Reads Nmap XML and runs default scripts and version detection (`-sC -sV`) only on TCP ports reported `open`.
+4. If `--udp` is enabled, scans the selected common UDP ports and runs `-sC -sV` only on UDP ports reported `open`.
+5. Reports `open|filtered` UDP ports separately as ambiguous, not confirmed open.
+6. Runs unauthenticated service checks and displays their results.
+7. After scanning, prompts to run ffuf for each HTTP or HTTPS service identified by Nmap.
 
 The terminal shows per-target scan phases and concise results for each port, with an overall progress bar in interactive terminals. Checks include WhatWeb technology fingerprints; FTP logins using `anonymous` and, if rejected, `ftp`; NFS exports; registered RPC services; DNS root SOA queries; anonymous SMB shares; and unauthenticated Redis PING. NFS and RPC checks run once per host. SSH and database logins requiring credentials, FTPS and unsupported services are reported as skipped. Full tool output is saved in `service-checks.txt` in the target's evidence folder. Missing tools, failures, timeouts and unrecognized output are reported explicitly and result in a nonzero exit status.
 
@@ -84,6 +85,7 @@ scans/
         ├── tcp-services.gnmap
         ├── tcp-services.xml
         ├── service-checks.txt
+        ├── host-discovery.xml
         └── scanpilot.log
 ```
 
@@ -95,6 +97,7 @@ UDP output files are added when UDP scanning is enabled; service-detection files
 
 - Only use ScanPilot against systems you own or are explicitly authorized to assess. The tool does not verify authorization or scope.
 - This version accepts individual IP addresses and hostnames, not CIDR ranges. It does not resolve hostnames itself; Nmap resolves names during scanning.
+- Nmap host discovery uses available probes, including TCP and, depending on privileges and network, ICMP or local-link discovery. A response may come from an intermediary; no response does not prove a host is down. Discovery is limited to 30 seconds or `--timeout` if shorter. Discovery errors are reported and produce a nonzero exit status, but the port scan is still attempted.
 - `-Pn` avoids incorrectly skipping hosts that block discovery probes, but can spend time scanning unavailable hosts.
 - A full TCP scan can be slow. The default timeout applies to each Nmap command; a target with multiple scan phases may take longer than one timeout interval.
 - UDP `open|filtered` is inconclusive. A clean or incomplete scan does not establish that a host is secure.

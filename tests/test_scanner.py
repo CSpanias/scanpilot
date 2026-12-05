@@ -1,15 +1,19 @@
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from scanpilot.scanner import (
     DetectedService,
+    HostDiscovery,
     ScanError,
     WebService,
     _no_dns_args,
+    _read_host_discovery,
     _read_ports,
     _read_services,
+    _tcp_response_reason,
     _web_services,
     scan_target,
     target_directory_name,
@@ -17,6 +21,48 @@ from scanpilot.scanner import (
 
 
 class NmapXmlTests(unittest.TestCase):
+    def test_reads_responsive_and_unresponsive_host_discovery(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            xml_path = Path(temp_dir) / "host-discovery.xml"
+            xml_path.write_text(
+                '<nmaprun><host><status state="up" reason="syn-ack"/></host>'
+                '<runstats><hosts up="1" down="0" total="1"/></runstats></nmaprun>',
+                encoding="utf-8",
+            )
+            self.assertEqual(_read_host_discovery(xml_path), HostDiscovery(True, "syn-ack"))
+            xml_path.write_text(
+                '<nmaprun><runstats><hosts up="0" down="1" total="1"/></runstats></nmaprun>',
+                encoding="utf-8",
+            )
+            self.assertEqual(_read_host_discovery(xml_path), HostDiscovery(False))
+
+    def test_missing_and_inconsistent_discovery_results_are_errors(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            xml_path = Path(temp_dir) / "host-discovery.xml"
+            for xml in (
+                "<nmaprun/>",
+                '<nmaprun><runstats><hosts up="0" down="0" total="0"/></runstats></nmaprun>',
+                '<nmaprun><runstats><hosts up="1" down="0" total="1"/></runstats></nmaprun>',
+            ):
+                xml_path.write_text(xml, encoding="utf-8")
+                with self.assertRaises(ScanError):
+                    _read_host_discovery(xml_path)
+
+    def test_tcp_scan_response_includes_open_and_closed_ports(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            xml_path = Path(temp_dir) / "tcp-ports.xml"
+            xml_path.write_text(
+                '<nmaprun><host><ports><extraports state="closed" count="65535"/>'
+                '</ports></host></nmaprun>', encoding="utf-8"
+            )
+            self.assertEqual(_tcp_response_reason(xml_path, (22,)), "TCP port 22 open")
+            self.assertEqual(_tcp_response_reason(xml_path, ()), "closed TCP ports")
+            xml_path.write_text(
+                '<nmaprun><host><ports><extraports state="filtered" count="65535"/>'
+                '</ports></host></nmaprun>', encoding="utf-8"
+            )
+            self.assertIsNone(_tcp_response_reason(xml_path, ()))
+
     def test_extracts_open_and_ambiguous_ports(self) -> None:
         xml = """<?xml version="1.0"?>
 <nmaprun>
@@ -82,11 +128,17 @@ class ScanWorkflowTests(unittest.TestCase):
     def test_scans_only_confirmed_open_ports_in_followups(self) -> None:
         commands: list[list[str]] = []
         phases: list[str] = []
+        discoveries: list[HostDiscovery] = []
 
         def fake_nmap(command: list[str], **_kwargs: object):
             commands.append(command)
             output_base = Path(command[command.index("-oA") + 1])
-            if "-p-" in command:
+            if "-sn" in command:
+                xml = (
+                    '<nmaprun><host><status state="up" reason="syn-ack"/></host>'
+                    '<runstats><hosts up="1" down="0" total="1"/></runstats></nmaprun>'
+                )
+            elif "-p-" in command:
                 xml = (
                     '<nmaprun><host><ports>'
                     '<port protocol="tcp" portid="22"><state state="open"/></port>'
@@ -138,6 +190,7 @@ class ScanWorkflowTests(unittest.TestCase):
                     udp=True,
                     udp_top_ports=100,
                     on_phase=phases.append,
+                    on_discovery=discoveries.append,
                 )
 
         self.assertEqual(result.tcp_open, (22, 80))
@@ -152,27 +205,118 @@ class ScanWorkflowTests(unittest.TestCase):
                 DetectedService(53, "udp", "domain"),
             ),
         )
-        self.assertEqual(len(commands), 4)
+        self.assertEqual(len(commands), 5)
+        self.assertEqual(discoveries, [HostDiscovery(True, "syn-ack")])
+        self.assertIn("-sn", commands[0])
+        self.assertNotIn("-Pn", commands[0])
+        self.assertIn("-Pn", commands[1])
         self.assertEqual(
             phases,
             [
+                "host discovery",
                 "full TCP port scan",
                 "TCP service detection",
                 "top 100 UDP port scan",
                 "UDP service detection",
             ],
         )
-        tcp_followup = commands[1]
+        tcp_followup = commands[2]
         self.assertEqual(tcp_followup[tcp_followup.index("-p") + 1], "22,80")
         self.assertIn("-sC", tcp_followup)
         self.assertIn("-sV", tcp_followup)
         self.assertNotIn("--version-light", tcp_followup)
-        udp_followup = commands[3]
+        udp_followup = commands[4]
         self.assertEqual(udp_followup[udp_followup.index("-p") + 1], "53")
         self.assertIn("-sU", udp_followup)
         self.assertIn("-sV", udp_followup)
         self.assertIn("-sC", udp_followup)
         self.assertNotIn("--version-light", udp_followup)
+
+    def test_unresponsive_host_still_gets_full_scan_with_pn(self) -> None:
+        commands, discoveries = [], []
+
+        def fake_nmap(command, **_kwargs):
+            commands.append(command)
+            output = Path(command[command.index("-oA") + 1])
+            if "-sn" in command:
+                xml = '<nmaprun><runstats><hosts up="0" down="1" total="1"/></runstats></nmaprun>'
+            else:
+                xml = "<nmaprun/>"
+            output.with_suffix(".xml").write_text(xml, encoding="utf-8")
+            return type("Completed", (), {"returncode": 0})()
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.scanner.shutil.which", return_value="nmap"),
+                patch("scanpilot.scanner.subprocess.run", side_effect=fake_nmap),
+            ):
+                scan_target(
+                    target="2001:db8::1",
+                    directory=Path(temp_dir) / "target",
+                    timing=3, timeout=60, udp=False, udp_top_ports=100,
+                    on_discovery=discoveries.append,
+                )
+
+        self.assertEqual(discoveries, [HostDiscovery(False)])
+        self.assertEqual(len(commands), 2)
+        self.assertTrue(all("-6" in command for command in commands))
+        self.assertIn("-Pn", commands[1])
+        self.assertIn("-p-", commands[1])
+
+    def test_unresponsive_discovery_reports_later_tcp_response(self) -> None:
+        discoveries = []
+
+        def fake_nmap(command, **_kwargs):
+            output = Path(command[command.index("-oA") + 1])
+            if "-sn" in command:
+                xml = '<nmaprun><runstats><hosts up="0" down="1" total="1"/></runstats></nmaprun>'
+            else:
+                xml = '<nmaprun><host><ports><extraports state="closed" count="65535"/></ports></host></nmaprun>'
+            output.with_suffix(".xml").write_text(xml, encoding="utf-8")
+            return type("Completed", (), {"returncode": 0})()
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.scanner.shutil.which", return_value="nmap"),
+                patch("scanpilot.scanner.subprocess.run", side_effect=fake_nmap),
+            ):
+                scan_target(
+                    target="192.0.2.10", directory=Path(temp_dir) / "target",
+                    timing=3, timeout=60, udp=False, udp_top_ports=100,
+                    on_discovery=discoveries.append,
+                )
+        self.assertEqual(
+            discoveries,
+            [HostDiscovery(False), HostDiscovery(True, "closed TCP ports", "tcp-scan")],
+        )
+
+    def test_discovery_timeout_is_reported_but_port_scan_still_runs(self) -> None:
+        commands, discoveries = [], []
+
+        def fake_nmap(command, **_kwargs):
+            commands.append(command)
+            if "-sn" in command:
+                raise subprocess.TimeoutExpired(command, 30)
+            output = Path(command[command.index("-oA") + 1])
+            output.with_suffix(".xml").write_text("<nmaprun/>", encoding="utf-8")
+            return type("Completed", (), {"returncode": 0})()
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.scanner.shutil.which", return_value="nmap"),
+                patch("scanpilot.scanner.subprocess.run", side_effect=fake_nmap),
+            ):
+                scan_target(
+                    target="192.0.2.10", directory=Path(temp_dir) / "target",
+                    timing=3, timeout=60, udp=False, udp_top_ports=100,
+                    on_discovery=discoveries.append,
+                )
+            log = (Path(temp_dir) / "target" / "scanpilot.log").read_text(encoding="utf-8")
+            self.assertIn("host discovery failed", log)
+        self.assertEqual(len(commands), 2)
+        self.assertIn("-Pn", commands[1])
+        self.assertTrue(discoveries[0].error)
+        self.assertIn("timed out", discoveries[0].reason)
 
 
 if __name__ == "__main__":

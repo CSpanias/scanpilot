@@ -2,6 +2,7 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from rich.text import Text
 from . import __version__
 from .scanner import (
     DetectedService,
+    HostDiscovery,
     ScanError,
     ScanResult,
     WebService,
@@ -101,6 +103,7 @@ def _scan_one(
     args: argparse.Namespace,
     run_directory: Path,
     on_phase: Callable[[str], None],
+    on_discovery: Callable[[HostDiscovery], None],
 ) -> ScanResult:
     return scan_target(
         target=target,
@@ -111,6 +114,7 @@ def _scan_one(
         udp_top_ports=args.udp_top_ports,
         nmap=args.nmap,
         on_phase=on_phase,
+        on_discovery=on_discovery,
     )
 
 
@@ -321,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     console.print()
     failures = 0
     check_failures = 0
+    discovery_errors: queue.SimpleQueue[str] = queue.SimpleQueue()
     completed_results: list[ScanResult] = []
     with Progress(
         SpinnerColumn(),
@@ -338,6 +343,29 @@ def main(argv: list[str] | None = None) -> int:
             label = phase[:1].upper() + phase[1:]
             console.print(Text.assemble(("[*]", "cyan"), f" {target}: {label}"))
 
+        def discovery_result(target: str, result: HostDiscovery) -> None:
+            if result.error:
+                discovery_errors.put(target)
+                errors.print(Text.assemble(
+                    ("[!]", "yellow"),
+                    f" {target}: Host discovery failed: {result.reason}; scanning with -Pn anyway",
+                ))
+            elif result.responsive:
+                reason = f" ({result.reason})" if result.reason else ""
+                message = (
+                    "TCP scan received a response"
+                    if result.source == "tcp-scan"
+                    else "Host discovery reports responsive"
+                )
+                console.print(Text.assemble(
+                    ("[+]", "green"), f" {target}: {message}{reason}"
+                ))
+            else:
+                errors.print(Text.assemble(
+                    ("[!]", "yellow"),
+                    f" {target}: No discovery response; scanning with -Pn anyway",
+                ))
+
         futures = {
             executor.submit(
                 _scan_one,
@@ -345,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
                 args,
                 run_directory,
                 lambda phase, target=target: announce(target, phase),
+                lambda result, target=target: discovery_result(target, result),
             ): target
             for target in targets
         }
@@ -366,8 +395,12 @@ def main(argv: list[str] | None = None) -> int:
                 progress.advance(task)
 
     ffuf_failures = _prompt_ffuf(completed_results, args.wordlist, console, errors)
-    style = "yellow" if failures or check_failures or ffuf_failures else "green"
+    discovery_error_count = discovery_errors.qsize()
+    has_errors = failures or discovery_error_count or check_failures or ffuf_failures
+    style = "yellow" if has_errors else "green"
     summary = f" Finished: {len(targets) - failures} completed, {failures} failed."
+    if discovery_error_count:
+        summary += f" Discovery errors: {discovery_error_count}."
     if check_failures:
         summary += f" Service check errors: {check_failures}."
     if ffuf_failures:
@@ -375,8 +408,8 @@ def main(argv: list[str] | None = None) -> int:
     console.print()
     console.print(
         Text.assemble(
-            ("[!]" if failures or check_failures or ffuf_failures else "[+]", style),
+            ("[!]" if has_errors else "[+]", style),
             summary,
         )
     )
-    return 1 if failures or check_failures or ffuf_failures else 0
+    return 1 if has_errors else 0

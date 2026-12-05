@@ -24,19 +24,13 @@ def _positive_int(value: str) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="scanpilot",
-        description="A cautious Nmap wrapper for explicitly authorized labs.",
+        description="A cautious Nmap wrapper for authorized labs.",
         epilog="Only scan systems you are authorized to assess.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     targets = parser.add_mutually_exclusive_group(required=True)
     targets.add_argument("target", nargs="?", help="single IP address or hostname")
     targets.add_argument("-iL", "--targets-file", type=Path, help="one target per line")
-    parser.add_argument(
-        "--authorized",
-        action="store_true",
-        required=True,
-        help="confirm you are authorized to scan every listed target",
-    )
     parser.add_argument("--udp", action="store_true", help="also scan selected UDP ports")
     parser.add_argument(
         "--udp-top-ports",

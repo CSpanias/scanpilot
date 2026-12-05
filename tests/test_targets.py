@@ -2,10 +2,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from scanpilot.cli import _build_parser
 from scanpilot.targets import TargetError, load_targets, validate_target
 
 
 class ValidateTargetTests(unittest.TestCase):
+    def test_cli_does_not_require_authorization_acknowledgement_flag(self) -> None:
+        args = _build_parser().parse_args(["192.0.2.10"])
+        self.assertEqual(args.target, "192.0.2.10")
+
     def test_accepts_ip_addresses_and_hostnames(self) -> None:
         self.assertEqual(validate_target("192.0.2.10"), "192.0.2.10")
         self.assertEqual(validate_target("2001:db8::1"), "2001:db8::1")

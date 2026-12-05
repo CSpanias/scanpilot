@@ -47,13 +47,13 @@ scanpilot --help
 
 ## Usage
 
-Every scan requires an explicit authorization acknowledgement. Targets must be individual IP addresses or hostnames; CIDR ranges are deliberately rejected in this first version. Use a target file for multiple explicitly scoped hosts.
+Targets must be individual IP addresses or hostnames; CIDR ranges are deliberately rejected in this first version. Use a target file for multiple explicitly scoped hosts, and only scan systems you are authorized to assess.
 
 ```bash
-scanpilot --authorized 192.0.2.10
-scanpilot --authorized app.example.test --udp
-scanpilot --authorized -iL targets.txt --jobs 2 --timeout 1200
-scanpilot --authorized -iL targets.txt --udp --udp-top-ports 100
+scanpilot 192.0.2.10
+scanpilot app.example.test --udp
+scanpilot -iL targets.txt --jobs 2 --timeout 1200
+scanpilot -iL targets.txt --udp --udp-top-ports 100
 ```
 
 Target-list files accept one IP address or hostname per line. Blank lines and lines beginning with `#` are ignored; inline comments are supported. Invalid entries stop the run rather than being silently skipped.
@@ -62,7 +62,6 @@ Target-list files accept one IP address or hostname per line. Blank lines and li
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--authorized` | Required | Confirm that every target is in scope and authorized. |
 | `-iL`, `--targets-file` | — | Read targets from a file instead of one positional target. |
 | `--udp` | Off | Run an additional UDP scan. |
 | `--udp-top-ports` | `100` | UDP port count when enabled: `20`, `100` or `1000`. |
@@ -76,7 +75,7 @@ Target-list files accept one IP address or hostname per line. Blank lines and li
 Example for a lab where UDP coverage is required:
 
 ```bash
-sudo scanpilot --authorized -iL lab-targets.txt --udp --timing 3
+sudo scanpilot -iL lab-targets.txt --udp --timing 3
 ```
 
 Keep the target list and assessment scope together. Use `--jobs 1` and a conservative timing template when scan impact or service stability is a concern. Full TCP scans and UDP scans can take a long time; test the workflow on an authorized lab before relying on it in a time-limited assessment.
@@ -119,7 +118,7 @@ python -m unittest discover -s tests -v
 
 ## Safety and limitations
 
-- Only use ScanPilot against systems you own or are explicitly authorized to assess. The authorization flag is an acknowledgement, not scope validation.
+- Only use ScanPilot against systems you own or are explicitly authorized to assess. The tool does not verify authorization or scope.
 - This version accepts individual IP addresses and hostnames, not CIDR ranges. It does not resolve hostnames itself; Nmap resolves names during scanning.
 - `-Pn` avoids incorrectly skipping hosts that block discovery probes, but can spend time scanning unavailable hosts.
 - A full TCP scan can be slow. The default timeout applies to each Nmap command; a target with multiple scan phases may take longer than one timeout interval.

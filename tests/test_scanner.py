@@ -107,8 +107,15 @@ class ScanWorkflowTests(unittest.TestCase):
         )
         tcp_followup = commands[1]
         self.assertEqual(tcp_followup[tcp_followup.index("-p") + 1], "22,80")
+        self.assertIn("-sC", tcp_followup)
+        self.assertIn("-sV", tcp_followup)
+        self.assertNotIn("--version-light", tcp_followup)
         udp_followup = commands[3]
         self.assertEqual(udp_followup[udp_followup.index("-p") + 1], "53")
+        self.assertIn("-sU", udp_followup)
+        self.assertIn("-sV", udp_followup)
+        self.assertIn("-sC", udp_followup)
+        self.assertNotIn("--version-light", udp_followup)
 
 
 if __name__ == "__main__":

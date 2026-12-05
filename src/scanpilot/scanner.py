@@ -112,8 +112,8 @@ def _service_scan(
         return
     port_list = ",".join(str(port) for port in ports)
     args = [
+        "-sC",
         "-sV",
-        "--version-light",
         "-Pn",
         f"-T{timing}",
         "--reason",

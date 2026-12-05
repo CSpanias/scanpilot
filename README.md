@@ -1,6 +1,6 @@
 # ScanPilot
 
-A small Python CLI that wraps Nmap for **explicitly authorized labs and assessments**. ScanPilot runs a full TCP port scan, performs lightweight service detection on confirmed open ports, and optionally checks a configurable number of common UDP ports. It keeps Nmap's normal, grepable and XML output for review.
+A small Python CLI that wraps Nmap for **explicitly authorized labs and assessments**. ScanPilot runs a full TCP port scan, optionally checks a configurable number of common UDP ports, and follows up with default scripts and service detection on confirmed open ports. It keeps Nmap's normal, grepable and XML output for review.
 
 ScanPilot is intentionally an orchestration and evidence tool, not an exploitation framework. It does not run vulnerability scripts, brute-force credentials, or automatically exploit findings.
 
@@ -58,11 +58,11 @@ Keep the target list and assessment scope together. Use `--jobs 1` and a conserv
 For each target, ScanPilot:
 
 1. Runs a full TCP connect scan (`-sT -p-`) without relying on host-discovery probes (`-Pn`).
-2. Reads Nmap XML and runs lightweight version detection only on TCP ports reported `open`.
-3. If `--udp` is enabled, scans the selected common UDP ports and follows up only on UDP ports reported `open`.
+2. Reads Nmap XML and runs default scripts and version detection (`-sC -sV`) only on TCP ports reported `open`.
+3. If `--udp` is enabled, scans the selected common UDP ports and runs `-sC -sV` only on UDP ports reported `open`.
 4. Reports `open|filtered` UDP ports separately as ambiguous, not confirmed open.
 
-The terminal shows per-target scan phases and results, with an overall progress bar in interactive terminals. Nmap command output is saved to a per-target log; process failures and timeouts are surfaced in the console. ScanPilot does not use Nmap's default scripts, `-A`, vulnerability scripts, exploit code or credential guessing.
+The terminal shows per-target scan phases and results, with an overall progress bar in interactive terminals. Nmap command output is saved to a per-target log; process failures and timeouts are surfaced in the console. ScanPilot does not use `-A`, vulnerability scripts, exploit code or credential guessing.
 
 Each run creates a folder named after the target or input filename, followed by a UTC timestamp to the nearest second. Runs with the same name and timestamp get a numeric suffix to avoid overwriting evidence.
 
@@ -90,5 +90,5 @@ UDP output files are added when UDP scanning is enabled; service-detection files
 - `-Pn` avoids incorrectly skipping hosts that block discovery probes, but can spend time scanning unavailable hosts.
 - A full TCP scan can be slow. The default timeout applies to each Nmap command; a target with multiple scan phases may take longer than one timeout interval.
 - UDP `open|filtered` is inconclusive. A clean or incomplete scan does not establish that a host is secure.
-- Version detection sends protocol probes. Use it only within scope and consider operational impact.
+- Version detection and default scripts send probes and may affect services. Use them only within scope and consider operational impact.
 - UDP scans may require elevated privileges. Errors are retained in the per-target log and reported rather than silently treated as success.

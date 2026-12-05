@@ -1,9 +1,7 @@
 import argparse
 import concurrent.futures
 import datetime as dt
-import ipaddress
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -24,13 +22,14 @@ from rich.text import Text
 
 from . import __version__
 from .scanner import (
-    DetectedService,
     ScanError,
     ScanResult,
     WebService,
+    _web_url,
     scan_target,
     target_directory_name,
 )
+from .service_checks import ServiceCheck, run_service_checks
 from .targets import TargetError, load_targets, validate_target
 
 
@@ -70,7 +69,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--wordlist",
         type=Path,
-        default=Path("/usr/share/seclists/Discovery/Web-Content/directory-list-2.3-medium.txt"),
+        default=Path("/usr/share/seclists/Discovery/Web-Content/raft-medium-directories-lowercase.txt"),
         help="wordlist for optional ffuf scans",
     )
     return parser
@@ -133,61 +132,49 @@ def _print_result(result: ScanResult, console: Console) -> None:
     table.add_row("Evidence", Text(str(result.directory)))
     console.print()
     console.print(table)
-    if result.services:
-        steps = Table(title="Suggested next steps", title_justify="left")
-        steps.add_column("Port", style="cyan")
-        steps.add_column("Service")
-        steps.add_column("Next step")
-        for service in result.services:
-            steps.add_row(
-                f"{service.port}/{service.protocol}",
-                Text(service.name),
-                Text(_suggest_next_step(result.target, service)),
-            )
-        console.print()
-        console.print(steps)
 
 
-def _web_url(target: str, service: WebService) -> str:
+def _print_checks(result: ScanResult, timeout: int, console: Console, errors: Console) -> int:
+    if not result.services:
+        return 0
+    console.print()
+
+    def announce(service: str, action: str) -> None:
+        console.print(Text.assemble(("[*]", "cyan"), f" {result.target} {service}: {action}"))
+
+    def display(check: ServiceCheck) -> None:
+        symbol, style = {
+            "success": ("[+]", "green"),
+            "negative": ("[!]", "yellow"),
+            "skipped": ("[!]", "yellow"),
+            "error": ("[-]", "red"),
+        }[check.status]
+        details = "".join(
+            char if char in "\n\t" or char.isprintable() else f"\\x{ord(char):02x}"
+            for char in check.details
+        )
+        destination = errors if check.status == "error" else console
+        destination.print(Text.assemble(
+            (symbol, style), f" {result.target} {check.service}: {details}"
+        ))
+
+    checks = run_service_checks(result, min(timeout, 15), announce, display)
+    if not checks:
+        return 0
+    failures = sum(check.status == "error" for check in checks)
+    evidence = result.directory / "service-checks.txt"
     try:
-        address = ipaddress.ip_address(target)
-    except ValueError:
-        host = target
-    else:
-        host = f"[{target.replace('%', '%25')}]" if address.version == 6 else target
-    return f"{service.scheme}://{host}:{service.port}"
-
-
-def _suggest_next_step(target: str, service: DetectedService) -> str:
-    name, port, protocol = service.name, service.port, service.protocol
-    host = shlex.quote(target)
-    if protocol == "tcp" and name.startswith("http"):
-        return "Review the site or accept the ffuf prompt after scanning."
-    if protocol == "tcp" and name == "ssh":
-        return f"ssh -p {port} {shlex.quote('<username>@' + target)}"
-    if protocol == "tcp" and name in {"ftp", "ftps"}:
-        if service.tls or name == "ftps":
-            return (
-                "Use a TLS-capable FTP client; try 'anonymous' or 'ftp' "
-                "as the username if permitted."
-            )
-        return f"ftp {host} {port}\nTry 'anonymous' or 'ftp' as the username if permitted."
-    if name == "domain":
-        tcp = " +tcp" if protocol == "tcp" else ""
-        return f"dig {shlex.quote('@' + target)} -p {port} '<domain>'{tcp}"
-    if name in {"nfs", "mountd"}:
-        return f"showmount -e {host}\nRequires the NFS mount service."
-    if protocol == "tcp" and name in {"microsoft-ds", "netbios-ssn"}:
-        if ":" in target:
-            return "Review SMB shares with an IPv6-capable SMB client."
-        return f"smbclient -L {shlex.quote('//' + target)} -N -p {port}"
-    if protocol == "tcp" and name == "mysql":
-        return f"mysql -h {host} -P {port} -u '<username>' -p"
-    if protocol == "tcp" and name in {"postgresql", "postgres"}:
-        return f"psql -h {host} -p {port} -U '<username>' -d '<database>'"
-    if protocol == "tcp" and name == "redis":
-        return f"redis-cli -h {host} -p {port}" + (" --tls" if service.tls else "")
-    return "Review the service details in the Nmap output."
+        evidence.write_text(
+            "\n\n".join(
+                f"{check.service}: {check.action} [{check.status}]\n{check.details}"
+                for check in checks
+            ) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        errors.print(Text.assemble(("[-]", "red"), f" Cannot write {evidence}: {exc}"))
+        failures += 1
+    return failures
 
 
 def _run_ffuf(result: ScanResult, service: WebService, wordlist: Path) -> Path:
@@ -247,6 +234,22 @@ def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, er
             console.print(Text("Please enter y or n.", style="yellow"))
         if answer not in {"y", "yes"}:
             continue
+        while not wordlist.is_file():
+            errors.print(Text.assemble(("[!]", "yellow"), f" Wordlist not found: {wordlist}"))
+            try:
+                path = console.input(Text("Wordlist path (leave blank to skip): ")).strip()
+            except EOFError:
+                errors.print(Text.assemble(("[-]", "red"), " Input ended; ffuf scan skipped."))
+                return failures + 1
+            if not path:
+                console.print(Text.assemble(("[!]", "yellow"), " ffuf scan skipped."))
+                break
+            try:
+                wordlist = Path(path).expanduser()
+            except RuntimeError as exc:
+                errors.print(Text.assemble(("[-]", "red"), f" Invalid wordlist path: {exc}"))
+        if not wordlist.is_file():
+            continue
         console.print(Text.assemble(("[*]", "cyan"), f" Running ffuf against {url}"))
         try:
             output = _run_ffuf(result, service, wordlist)
@@ -290,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     console.print(Text.assemble(("[*]", "cyan"), f" Evidence directory: {run_directory}"))
     console.print()
     failures = 0
+    check_failures = 0
     completed_results: list[ScanResult] = []
     with Progress(
         SpinnerColumn(),
@@ -323,6 +327,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = future.result()
                 completed_results.append(result)
                 _print_result(result, console)
+                check_failures += _print_checks(result, args.timeout, console, errors)
             except ScanError as exc:
                 failures += 1
                 errors.print(Text.assemble(("[-]", "red"), f" {target}: {exc}"))
@@ -330,15 +335,17 @@ def main(argv: list[str] | None = None) -> int:
                 progress.advance(task)
 
     ffuf_failures = _prompt_ffuf(completed_results, args.wordlist, console, errors)
-    style = "yellow" if failures or ffuf_failures else "green"
+    style = "yellow" if failures or check_failures or ffuf_failures else "green"
     summary = f" Finished: {len(targets) - failures} completed, {failures} failed."
+    if check_failures:
+        summary += f" Service check errors: {check_failures}."
     if ffuf_failures:
         summary += f" ffuf failures: {ffuf_failures}."
     console.print()
     console.print(
         Text.assemble(
-            ("[!]" if failures or ffuf_failures else "[+]", style),
+            ("[!]" if failures or check_failures or ffuf_failures else "[+]", style),
             summary,
         )
     )
-    return 1 if failures or ffuf_failures else 0
+    return 1 if failures or check_failures or ffuf_failures else 0

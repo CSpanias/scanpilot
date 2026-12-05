@@ -38,6 +38,16 @@ class ScanResult:
     services: tuple[DetectedService, ...] = ()
 
 
+def _web_url(target: str, service: WebService) -> str:
+    try:
+        address = ipaddress.ip_address(target)
+    except ValueError:
+        host = target
+    else:
+        host = f"[{target.replace('%', '%25')}]" if address.version == 6 else target
+    return f"{service.scheme}://{host}:{service.port}"
+
+
 def target_directory_name(target: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", target)
 

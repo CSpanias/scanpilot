@@ -1,0 +1,220 @@
+import ipaddress
+import re
+import shlex
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+
+
+class ScanError(RuntimeError):
+    """Raised when an Nmap phase cannot be completed reliably."""
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    target: str
+    directory: Path
+    tcp_open: tuple[int, ...]
+    udp_open: tuple[int, ...]
+    udp_ambiguous: tuple[int, ...]
+
+
+def target_directory_name(target: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", target)
+
+
+def _no_dns_args(target: str) -> list[str]:
+    try:
+        ipaddress.ip_address(target)
+    except ValueError:
+        return []
+    return ["-n"]
+
+
+def _read_ports(xml_path: Path, protocol: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise ScanError(f"Cannot read Nmap XML output {xml_path}: {exc}") from exc
+
+    open_ports: set[int] = set()
+    ambiguous_ports: set[int] = set()
+    for port in root.findall(f".//port[@protocol='{protocol}']"):
+        state = port.find("state")
+        if state is None:
+            continue
+        try:
+            port_number = int(port.attrib["portid"])
+        except (KeyError, ValueError) as exc:
+            raise ScanError(f"Invalid port entry in Nmap XML output {xml_path}") from exc
+        if state.get("state") == "open":
+            open_ports.add(port_number)
+        elif state.get("state") == "open|filtered":
+            ambiguous_ports.add(port_number)
+    return tuple(sorted(open_ports)), tuple(sorted(ambiguous_ports))
+
+
+def _run_nmap(
+    *,
+    nmap: str,
+    args: list[str],
+    target: str,
+    output_base: Path,
+    timeout: int,
+    log_path: Path,
+    phase: str,
+) -> None:
+    command = [nmap, *args, "-oA", str(output_base), target]
+    with log_path.open("a", encoding="utf-8") as log:
+        log.write(f"\n### {phase}\n$ {shlex.join(command)}\n")
+        log.flush()
+        try:
+            completed = subprocess.run(
+                command,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            log.write(f"\nScanPilot: {phase} exceeded timeout of {timeout} seconds.\n")
+            raise ScanError(
+                f"{phase} timed out after {timeout} seconds; see {log_path}"
+            ) from exc
+        except OSError as exc:
+            raise ScanError(f"Unable to run Nmap for {phase}: {exc}") from exc
+
+        if completed.returncode != 0:
+            raise ScanError(
+                f"{phase} exited with status {completed.returncode}; see {log_path}"
+            )
+
+
+def _service_scan(
+    *,
+    nmap: str,
+    target: str,
+    ports: tuple[int, ...],
+    protocol: str,
+    directory: Path,
+    timing: int,
+    timeout: int,
+    log_path: Path,
+) -> None:
+    if not ports:
+        return
+    port_list = ",".join(str(port) for port in ports)
+    args = [
+        "-sV",
+        "--version-light",
+        "-Pn",
+        f"-T{timing}",
+        "--reason",
+        "-p",
+        port_list,
+    ]
+    args[3:3] = _no_dns_args(target)
+    if protocol == "udp":
+        args.insert(0, "-sU")
+    _run_nmap(
+        nmap=nmap,
+        args=args,
+        target=target,
+        output_base=directory / f"{protocol}-services",
+        timeout=timeout,
+        log_path=log_path,
+        phase=f"{protocol.upper()} service detection",
+    )
+
+
+def scan_target(
+    *,
+    target: str,
+    directory: Path,
+    timing: int,
+    timeout: int,
+    udp: bool,
+    udp_top_ports: int,
+    nmap: str = "nmap",
+) -> ScanResult:
+    nmap_path = shutil.which(nmap)
+    if nmap_path is None:
+        raise ScanError(f"Nmap executable not found: {nmap}")
+
+    directory.mkdir(parents=True, exist_ok=True)
+    log_path = directory / "scanpilot.log"
+    tcp_args = [
+        "-sT",
+        "-Pn",
+        f"-T{timing}",
+        "--max-retries",
+        "2",
+        "--reason",
+        "-p-",
+    ]
+    tcp_args[2:2] = _no_dns_args(target)
+    _run_nmap(
+        nmap=nmap_path,
+        args=tcp_args,
+        target=target,
+        output_base=directory / "tcp-ports",
+        timeout=timeout,
+        log_path=log_path,
+        phase="full TCP port scan",
+    )
+    tcp_open, _ = _read_ports(directory / "tcp-ports.xml", "tcp")
+    _service_scan(
+        nmap=nmap_path,
+        target=target,
+        ports=tcp_open,
+        protocol="tcp",
+        directory=directory,
+        timing=timing,
+        timeout=timeout,
+        log_path=log_path,
+    )
+
+    udp_open: tuple[int, ...] = ()
+    udp_ambiguous: tuple[int, ...] = ()
+    if udp:
+        udp_args = [
+            "-sU",
+            "-Pn",
+            f"-T{timing}",
+            "--max-retries",
+            "1",
+            "--top-ports",
+            str(udp_top_ports),
+            "--reason",
+        ]
+        udp_args[2:2] = _no_dns_args(target)
+        _run_nmap(
+            nmap=nmap_path,
+            args=udp_args,
+            target=target,
+            output_base=directory / "udp-ports",
+            timeout=timeout,
+            log_path=log_path,
+            phase=f"top {udp_top_ports} UDP port scan",
+        )
+        udp_open, udp_ambiguous = _read_ports(directory / "udp-ports.xml", "udp")
+        _service_scan(
+            nmap=nmap_path,
+            target=target,
+            ports=udp_open,
+            protocol="udp",
+            directory=directory,
+            timing=timing,
+            timeout=timeout,
+            log_path=log_path,
+        )
+
+    return ScanResult(
+        target=target,
+        directory=directory,
+        tcp_open=tcp_open,
+        udp_open=udp_open,
+        udp_ambiguous=udp_ambiguous,
+    )

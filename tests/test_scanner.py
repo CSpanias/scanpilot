@@ -1,0 +1,104 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scanpilot.scanner import (
+    ScanError,
+    _no_dns_args,
+    _read_ports,
+    scan_target,
+    target_directory_name,
+)
+
+
+class NmapXmlTests(unittest.TestCase):
+    def test_extracts_open_and_ambiguous_ports(self) -> None:
+        xml = """<?xml version="1.0"?>
+<nmaprun>
+  <host>
+    <ports>
+      <port protocol="udp" portid="53"><state state="open"/></port>
+      <port protocol="udp" portid="161"><state state="open|filtered"/></port>
+      <port protocol="udp" portid="500"><state state="closed"/></port>
+      <port protocol="tcp" portid="80"><state state="open"/></port>
+    </ports>
+  </host>
+</nmaprun>"""
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            xml_path = Path(temp_dir) / "nmap.xml"
+            xml_path.write_text(xml, encoding="utf-8")
+            self.assertEqual(_read_ports(xml_path, "udp"), ((53,), (161,)))
+            self.assertEqual(_read_ports(xml_path, "tcp"), ((80,), ()))
+
+    def test_invalid_xml_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            xml_path = Path(temp_dir) / "nmap.xml"
+            xml_path.write_text("<nmaprun>", encoding="utf-8")
+            with self.assertRaises(ScanError):
+                _read_ports(xml_path, "tcp")
+
+    def test_target_folder_name_is_safe(self) -> None:
+        self.assertEqual(target_directory_name("2001:db8::1"), "2001_db8__1")
+
+    def test_dns_lookup_is_disabled_only_for_ip_targets(self) -> None:
+        self.assertEqual(_no_dns_args("192.0.2.10"), ["-n"])
+        self.assertEqual(_no_dns_args("app.example.test"), [])
+
+
+class ScanWorkflowTests(unittest.TestCase):
+    def test_scans_only_confirmed_open_ports_in_followups(self) -> None:
+        commands: list[list[str]] = []
+
+        def fake_nmap(command: list[str], **_kwargs: object):
+            commands.append(command)
+            output_base = Path(command[command.index("-oA") + 1])
+            if "-p-" in command:
+                xml = (
+                    '<nmaprun><host><ports>'
+                    '<port protocol="tcp" portid="22"><state state="open"/></port>'
+                    '<port protocol="tcp" portid="80"><state state="open"/></port>'
+                    '</ports></host></nmaprun>'
+                )
+            elif "--top-ports" in command:
+                xml = (
+                    '<nmaprun><host><ports>'
+                    '<port protocol="udp" portid="53"><state state="open"/></port>'
+                    '<port protocol="udp" portid="161"><state state="open|filtered"/></port>'
+                    '</ports></host></nmaprun>'
+                )
+            else:
+                xml = "<nmaprun/>"
+            output_base.with_suffix(".xml").write_text(xml, encoding="utf-8")
+
+            class Completed:
+                returncode = 0
+
+            return Completed()
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.scanner.shutil.which", return_value="nmap"),
+                patch("scanpilot.scanner.subprocess.run", side_effect=fake_nmap),
+            ):
+                result = scan_target(
+                    target="192.0.2.10",
+                    directory=Path(temp_dir) / "target",
+                    timing=3,
+                    timeout=60,
+                    udp=True,
+                    udp_top_ports=100,
+                )
+
+        self.assertEqual(result.tcp_open, (22, 80))
+        self.assertEqual(result.udp_open, (53,))
+        self.assertEqual(result.udp_ambiguous, (161,))
+        self.assertEqual(len(commands), 4)
+        tcp_followup = commands[1]
+        self.assertEqual(tcp_followup[tcp_followup.index("-p") + 1], "22,80")
+        udp_followup = commands[3]
+        self.assertEqual(udp_followup[udp_followup.index("-p") + 1], "53")
+
+
+if __name__ == "__main__":
+    unittest.main()

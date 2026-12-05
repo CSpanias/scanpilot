@@ -62,7 +62,7 @@ For each target, ScanPilot:
 3. If `--udp` is enabled, scans the selected common UDP ports and follows up only on UDP ports reported `open`.
 4. Reports `open|filtered` UDP ports separately as ambiguous, not confirmed open.
 
-It does not use Nmap's default scripts, `-A`, vulnerability scripts, exploit code or credential guessing. Nmap command output is saved to a per-target log; process failures and timeouts are surfaced in the console.
+The terminal shows per-target scan phases and results, with an overall progress bar in interactive terminals. Nmap command output is saved to a per-target log; process failures and timeouts are surfaced in the console. ScanPilot does not use Nmap's default scripts, `-A`, vulnerability scripts, exploit code or credential guessing.
 
 Each run creates a timestamped output folder:
 

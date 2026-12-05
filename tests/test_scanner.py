@@ -49,6 +49,7 @@ class NmapXmlTests(unittest.TestCase):
 class ScanWorkflowTests(unittest.TestCase):
     def test_scans_only_confirmed_open_ports_in_followups(self) -> None:
         commands: list[list[str]] = []
+        phases: list[str] = []
 
         def fake_nmap(command: list[str], **_kwargs: object):
             commands.append(command)
@@ -88,12 +89,22 @@ class ScanWorkflowTests(unittest.TestCase):
                     timeout=60,
                     udp=True,
                     udp_top_ports=100,
+                    on_phase=phases.append,
                 )
 
         self.assertEqual(result.tcp_open, (22, 80))
         self.assertEqual(result.udp_open, (53,))
         self.assertEqual(result.udp_ambiguous, (161,))
         self.assertEqual(len(commands), 4)
+        self.assertEqual(
+            phases,
+            [
+                "full TCP port scan",
+                "TCP service detection",
+                "top 100 UDP port scan",
+                "UDP service detection",
+            ],
+        )
         tcp_followup = commands[1]
         self.assertEqual(tcp_followup[tcp_followup.index("-p") + 1], "22,80")
         udp_followup = commands[3]

@@ -6,6 +6,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 
 class ScanError(RuntimeError):
@@ -65,7 +66,10 @@ def _run_nmap(
     timeout: int,
     log_path: Path,
     phase: str,
+    on_phase: Callable[[str], None] | None,
 ) -> None:
+    if on_phase is not None:
+        on_phase(phase)
     command = [nmap, *args, "-oA", str(output_base), target]
     with log_path.open("a", encoding="utf-8") as log:
         log.write(f"\n### {phase}\n$ {shlex.join(command)}\n")
@@ -102,6 +106,7 @@ def _service_scan(
     timing: int,
     timeout: int,
     log_path: Path,
+    on_phase: Callable[[str], None] | None,
 ) -> None:
     if not ports:
         return
@@ -126,6 +131,7 @@ def _service_scan(
         timeout=timeout,
         log_path=log_path,
         phase=f"{protocol.upper()} service detection",
+        on_phase=on_phase,
     )
 
 
@@ -138,6 +144,7 @@ def scan_target(
     udp: bool,
     udp_top_ports: int,
     nmap: str = "nmap",
+    on_phase: Callable[[str], None] | None = None,
 ) -> ScanResult:
     nmap_path = shutil.which(nmap)
     if nmap_path is None:
@@ -163,6 +170,7 @@ def scan_target(
         timeout=timeout,
         log_path=log_path,
         phase="full TCP port scan",
+        on_phase=on_phase,
     )
     tcp_open, _ = _read_ports(directory / "tcp-ports.xml", "tcp")
     _service_scan(
@@ -174,6 +182,7 @@ def scan_target(
         timing=timing,
         timeout=timeout,
         log_path=log_path,
+        on_phase=on_phase,
     )
 
     udp_open: tuple[int, ...] = ()
@@ -198,6 +207,7 @@ def scan_target(
             timeout=timeout,
             log_path=log_path,
             phase=f"top {udp_top_ports} UDP port scan",
+            on_phase=on_phase,
         )
         udp_open, udp_ambiguous = _read_ports(directory / "udp-ports.xml", "udp")
         _service_scan(
@@ -209,6 +219,7 @@ def scan_target(
             timing=timing,
             timeout=timeout,
             log_path=log_path,
+            on_phase=on_phase,
         )
 
     return ScanResult(

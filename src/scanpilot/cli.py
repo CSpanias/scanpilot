@@ -1,8 +1,10 @@
 import argparse
 import concurrent.futures
 import datetime as dt
+import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -32,7 +34,7 @@ from .scanner import (
     target_directory_name,
 )
 from .reporting import summarize_service
-from .service_checks import run_service_checks
+from .service_checks import ServiceCheck, _nfs_mount_check, run_service_checks
 from .targets import TargetError, load_targets, validate_target
 
 
@@ -72,7 +74,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--wordlist",
         type=Path,
-        default=Path("/usr/share/seclists/Discovery/Web-Content/raft-medium-directories-lowercase.txt"),
+        default=Path("/usr/share/seclists/Discovery/Web-Content/DirBuster-2007_directory-list-2.3-medium.txt"),
         help="wordlist for optional ffuf scans",
     )
     return parser
@@ -130,9 +132,12 @@ def _print_checks(
     console: Console,
     errors: Console,
     on_start: Callable[[str, str], None],
+    mount_check: Callable[[str, str, int], ServiceCheck] | None = None,
+    before_output: Callable[[], None] = lambda: None,
 ) -> int:
     console.print()
-    checks = run_service_checks(result, min(timeout, 15), on_start, lambda _: None)
+    checks = run_service_checks(result, min(timeout, 15), on_start, lambda _: None, mount_check)
+    before_output()
     failures = sum(check.status == "error" for check in checks)
     if checks:
         evidence = result.directory / "service-checks.txt"
@@ -167,11 +172,12 @@ def _print_checks(
             host_status, host_details = summarize_service(
                 DetectedService(port, protocol, "nfs"), checks
             )
-            if host_status != "skipped":
+            if any(check.service == "NFS" for check in checks):
                 details += f"; host {host_details}"
                 mountd_exports_shown = True
+                if host_status in {"error", "skipped"}:
+                    status = host_status
                 if host_status == "error":
-                    status = "error"
                     if host_details.startswith("Could not interpret tool output"):
                         parse_errors.add("NFS")
         if status == "error" and details.startswith("Could not interpret tool output"):
@@ -187,7 +193,12 @@ def _print_checks(
         details = "".join(
             char if char.isprintable() else f"\\x{ord(char):02x}" for char in details
         )
-        symbol, style = ("✔", "green") if status in {"success", "negative"} else ("!", "yellow")
+        symbol, style = {
+            "success": ("●", "red"),
+            "negative": ("✔", "green"),
+            "skipped": ("!", "yellow"),
+            "error": ("!", "yellow"),
+        }[status]
         destination = errors if status == "error" else console
         port_label = f"{port}/{protocol}"
         destination.print(Text.assemble(
@@ -208,6 +219,90 @@ def _print_checks(
     return failures
 
 
+def _nfs_inspector(
+    console: Console,
+    pause: Callable[[], None],
+    resume: Callable[[], None],
+) -> Callable[[str, str, int], ServiceCheck]:
+    permissions: dict[str, bool] = {}
+
+    def inspect(target: str, export: str, timeout: int) -> ServiceCheck:
+        if sys.platform != "linux" or os.geteuid() == 0:
+            return _nfs_mount_check(target, export, timeout)
+        label, action = "NFS mount", f"Inspecting {export}"
+        if not sys.stdin.isatty() or not console.is_terminal:
+            message = f"{export}: sudo requires an interactive terminal; run as root to inspect"
+            return ServiceCheck(label, action, "error", message, message)
+        sudo = shutil.which("sudo")
+        if sudo is None:
+            message = f"{export}: sudo not found; run as root to inspect"
+            return ServiceCheck(label, action, "error", message, message)
+        if target not in permissions:
+            pause()
+            try:
+                while True:
+                    try:
+                        answer = console.input(Text(
+                            f"\nUse sudo to inspect NFS exports read-only on {target}? [y/N]: "
+                        )).strip().lower()
+                    except EOFError:
+                        message = f"{export}: input ended; sudo inspection skipped"
+                        return ServiceCheck(label, action, "error", message, message)
+                    if answer in {"", "n", "no", "y", "yes"}:
+                        break
+                    console.print(Text("Please enter y or n.", style="yellow"))
+                if answer in {"y", "yes"}:
+                    try:
+                        authenticated = subprocess.run([sudo, "-v"], check=False)
+                    except OSError as exc:
+                        message = f"{export}: sudo authentication failed: {exc}"
+                        return ServiceCheck(label, action, "error", message, message)
+                    if authenticated.returncode:
+                        message = f"{export}: sudo authentication failed (exit {authenticated.returncode})"
+                        return ServiceCheck(label, action, "error", message, message)
+                permissions[target] = answer in {"y", "yes"}
+            finally:
+                resume()
+        if not permissions[target]:
+            message = f"{export}: sudo inspection declined"
+            return ServiceCheck(label, action, "skipped", message, message)
+
+        script = (
+            "import dataclasses, json, sys; "
+            "from scanpilot.service_checks import _nfs_mount_check; "
+            "print(json.dumps(dataclasses.asdict(_nfs_mount_check(sys.argv[1], sys.argv[2], int(sys.argv[3])))))"
+        )
+        try:
+            completed = subprocess.run(
+                [sudo, "-n", "--", sys.executable, "-c", script, target, export, str(timeout)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            )
+        except OSError as exc:
+            message = f"{export}: sudo inspection failed: {exc}"
+            return ServiceCheck(label, action, "error", message, message)
+        if completed.returncode:
+            detail = completed.stderr.strip() or f"exit {completed.returncode}"
+            message = f"{export}: sudo inspection failed: {detail}"
+            return ServiceCheck(label, action, "error", message, message)
+        try:
+            data = json.loads(completed.stdout)
+            if (
+                not isinstance(data, dict)
+                or data.get("service") != label
+                or data.get("action") != action
+                or data.get("status") not in {"success", "negative", "skipped", "error"}
+                or not isinstance(data.get("details"), str)
+                or not isinstance(data.get("summary"), str)
+            ):
+                raise ValueError("unexpected response")
+            return ServiceCheck(label, action, data["status"], data["details"], data["summary"])
+        except (ValueError, TypeError) as exc:
+            message = f"{export}: invalid sudo inspection response: {exc}"
+            return ServiceCheck(label, action, "error", message, message)
+
+    return inspect
+
+
 def _run_ffuf(result: ScanResult, service: WebService, wordlist: Path) -> Path:
     ffuf = shutil.which("ffuf")
     if ffuf is None:
@@ -215,21 +310,56 @@ def _run_ffuf(result: ScanResult, service: WebService, wordlist: Path) -> Path:
     if not wordlist.is_file():
         raise ScanError(f"ffuf wordlist not found: {wordlist}; use --wordlist to select one")
     output = result.directory / f"ffuf-{service.scheme}-{service.port}.json"
+    log = result.directory / f"ffuf-{service.scheme}-{service.port}.log"
     command = [
         ffuf, "-u", f"{_web_url(result.target, service)}/FUZZ", "-w", str(wordlist),
-        "-ac", "-c", "-ic", "-recursion", "-recursion-depth", "3", "-o", str(output),
+        "-ac", "-ic", "-recursion", "-recursion-depth", "3", "-o", str(output),
         "-of", "json",
     ]
     try:
-        completed = subprocess.run(command, check=False)
+        with log.open("w", encoding="utf-8") as evidence:
+            completed = subprocess.run(command, stdout=evidence, stderr=subprocess.STDOUT, check=False)
     except OSError as exc:
         raise ScanError(f"Unable to run ffuf: {exc}") from exc
     if completed.returncode != 0:
         raise ScanError(
             f"ffuf exited with status {completed.returncode} "
-            f"for {_web_url(result.target, service)}"
+            f"for {_web_url(result.target, service)}; see {log}"
         )
     return output
+
+
+def _ffuf_results(output: Path) -> list[tuple[str, int, int]]:
+    try:
+        data = json.loads(output.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            raise ValueError("missing results list")
+        results = []
+        for item in data["results"]:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("url"), str)
+                or type(item.get("status")) is not int
+                or type(item.get("length")) is not int
+            ):
+                raise ValueError("invalid result entry")
+            results.append((item["url"], item["status"], item["length"]))
+        return results
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ScanError(f"Cannot read ffuf results {output}: {exc}") from exc
+
+
+def _ffuf_request_errors(output: Path) -> int:
+    log = output.with_suffix(".log")
+    try:
+        errors = 0
+        with log.open(encoding="utf-8", errors="replace") as evidence:
+            for line in evidence:
+                for match in re.finditer(r":: Errors:\s*(\d+)\s*::", line):
+                    errors = int(match.group(1))
+        return errors
+    except OSError as exc:
+        raise ScanError(f"Cannot read ffuf log {log}: {exc}") from exc
 
 
 def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, errors: Console) -> int:
@@ -250,45 +380,77 @@ def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, er
         return 0
 
     failures = 0
-    for result, service in web_targets:
-        url = _web_url(result.target, service)
-        while True:
-            try:
-                answer = console.input(Text(f"\nRun ffuf against {url}? [y/N]: ")).strip().lower()
-            except EOFError:
-                errors.print(
-                    Text.assemble(("[-]", "red"), " Input ended; remaining ffuf prompts skipped.")
-                )
-                return failures + 1
-            if answer in {"", "n", "no", "y", "yes"}:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        pending: dict[concurrent.futures.Future[Path], tuple[ScanResult, WebService]] = {}
+        for result, service in web_targets:
+            url = _web_url(result.target, service)
+            while True:
+                try:
+                    answer = console.input(Text(f"\nRun ffuf against {url}? [y/N]: ")).strip().lower()
+                except EOFError:
+                    errors.print(Text.assemble(("[-]", "red"), " Input ended; remaining ffuf prompts skipped."))
+                    failures += 1
+                    answer = None
+                    break
+                if answer in {"", "n", "no", "y", "yes"}:
+                    break
+                console.print(Text("Please enter y or n.", style="yellow"))
+            if answer is None:
                 break
-            console.print(Text("Please enter y or n.", style="yellow"))
-        if answer not in {"y", "yes"}:
-            continue
-        while not wordlist.is_file():
-            errors.print(Text.assemble(("[!]", "yellow"), f" Wordlist not found: {wordlist}"))
-            try:
-                path = console.input(Text("Wordlist path (leave blank to skip): ")).strip()
-            except EOFError:
-                errors.print(Text.assemble(("[-]", "red"), " Input ended; ffuf scan skipped."))
-                return failures + 1
-            if not path:
-                console.print(Text.assemble(("[!]", "yellow"), " ffuf scan skipped."))
+            if answer not in {"y", "yes"}:
+                continue
+            selected = wordlist
+            while True:
+                try:
+                    path = console.input(Text(
+                        f"Wordlist [{selected}] (Enter to use, path to change, - to skip): "
+                    )).strip()
+                except EOFError:
+                    errors.print(Text.assemble(("[-]", "red"), " Input ended; remaining ffuf prompts skipped."))
+                    failures += 1
+                    path = None
+                    break
+                if path == "-":
+                    console.print(Text.assemble(("[!]", "yellow"), " ffuf scan skipped."))
+                    break
+                if path:
+                    try:
+                        selected = Path(path).expanduser()
+                    except (RuntimeError, ValueError) as exc:
+                        errors.print(Text.assemble(("[-]", "red"), f" Invalid wordlist path: {exc}"))
+                        continue
+                if selected.is_file():
+                    pending[executor.submit(_run_ffuf, result, service, selected)] = (result, service)
+                    console.print(Text.assemble(("[*]", "cyan"), f" ffuf queued for {url}"))
+                    break
+                errors.print(Text.assemble(("[!]", "yellow"), f" Wordlist not found: {selected}"))
+            if path is None:
                 break
+
+        for future in concurrent.futures.as_completed(pending):
+            result, service = pending[future]
+            url = _web_url(result.target, service)
             try:
-                wordlist = Path(path).expanduser()
-            except RuntimeError as exc:
-                errors.print(Text.assemble(("[-]", "red"), f" Invalid wordlist path: {exc}"))
-        if not wordlist.is_file():
-            continue
-        console.print(Text.assemble(("[*]", "cyan"), f" Running ffuf against {url}"))
-        try:
-            output = _run_ffuf(result, service, wordlist)
-        except ScanError as exc:
-            failures += 1
-            errors.print(Text.assemble(("[-]", "red"), f" {exc}"))
-        else:
-            console.print(Text.assemble(("[+]", "green"), f" ffuf results: {output}"))
+                output = future.result()
+                matches = _ffuf_results(output)
+                request_errors = _ffuf_request_errors(output)
+            except ScanError as exc:
+                failures += 1
+                errors.print(Text.assemble(("!", "yellow"), f" {url}: {exc}"))
+                continue
+            symbol, style = (
+                ("!", "yellow") if request_errors else
+                ("●", "red") if matches else ("✔", "green")
+            )
+            if request_errors:
+                failures += 1
+            warning = f"; {request_errors} request error(s), see {output.with_suffix('.log')}" if request_errors else ""
+            console.print(Text.assemble(
+                (symbol, style), f" {url} ffuf: {len(matches)} result(s); evidence: {output}{warning}"
+            ))
+            for match_url, status, length in matches:
+                safe_url = "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in match_url)
+                console.print(Text(f"  {safe_url} [{status}] {length} bytes"))
     return failures
 
 
@@ -338,6 +500,7 @@ def main(argv: list[str] | None = None) -> int:
         disable=not console.is_terminal,
     ) as progress, concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as executor:
         task = progress.add_task("Targets", total=len(targets))
+        inspect_nfs = _nfs_inspector(console, progress.stop, progress.start)
 
         def announce(target: str, phase: str) -> None:
             label = phase[:1].upper() + phase[1:]
@@ -386,8 +549,11 @@ def main(argv: list[str] | None = None) -> int:
                 check_failures += _print_checks(
                     result, args.timeout, console, errors,
                     lambda service, action: progress.update(task, description=f"{target}: {action}"),
+                    inspect_nfs,
+                    progress.stop,
                 )
                 progress.update(task, description="Targets")
+                progress.start()
             except ScanError as exc:
                 failures += 1
                 errors.print(Text.assemble(("[-]", "red"), f" {target}: {exc}"))

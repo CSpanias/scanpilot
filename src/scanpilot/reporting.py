@@ -160,6 +160,13 @@ def summarize_service(
             summary += "; " + "; ".join(item.summary or item.details for item in mount_checks)
             if any(item.status == "error" for item in mount_checks):
                 return "error", summary
+            if any(item.status == "skipped" for item in mount_checks):
+                return "skipped", summary
     if host_exports:
         summary = f"Host {summary[:1].lower()}{summary[1:]}"
+    if summary.startswith((
+        "No technologies identified", "No RPC services listed", "Port not listed by rpcinfo",
+        "No SOA answer", "No shares listed", "No exports listed", "Host no exports listed",
+    )):
+        return "negative", summary
     return "success", summary

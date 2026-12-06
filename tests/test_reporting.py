@@ -64,6 +64,10 @@ class ServiceOutputTests(unittest.TestCase):
         self.assertEqual(failures, 0)
         self.assertEqual(stderr.getvalue(), "")
         self.assertIn(f"{'21/tcp':<11} {'ftp':<12} Anonymous login rejected (anonymous, ftp)", text)
+        self.assertIn("✔ 21/tcp", text)
+        self.assertIn("! 22/tcp", text)
+        self.assertIn("● 80/tcp", text)
+        self.assertIn("● 111/tcp", text)
         self.assertIn(f"{'22/tcp':<11} {'ssh':<12} Credentials required", text)
         self.assertIn(f"{'80/tcp':<11} {'http':<12} Apache: 2.4.18; HTML5; HTTPServer:", text)
         self.assertIn(f"{'111/tcp':<11} {'rpcbind':<12} RPC services: portmapper, mountd, nfs, nlockmgr", text)
@@ -103,6 +107,26 @@ class ServiceOutputTests(unittest.TestCase):
         self.assertIn("20048/tcp", stderr.getvalue())
         self.assertIn("showmount not found", stderr.getvalue())
 
+    def test_mountd_only_shows_exports_when_sudo_is_declined(self) -> None:
+        output = io.StringIO()
+        services = (DetectedService(20048, "tcp", "mountd"),)
+        checks = (
+            ServiceCheck("RPC", "Listing registered RPC services", "success",
+                         "program vers proto port service\n100005 3 tcp 20048 mountd"),
+            ServiceCheck("NFS", "Listing exports", "success", "Export list for host:\n/share *"),
+            ServiceCheck("NFS mount", "Inspecting /share", "skipped", "sudo inspection declined"),
+        )
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("192.0.2.10", Path(temp_dir), (20048,), (), (), (), services)
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                failures = _print_checks(
+                    result, 15, Console(file=output, width=200), Console(file=io.StringIO()), lambda *_: None
+                )
+        self.assertEqual(failures, 0)
+        self.assertIn("! 20048/tcp", output.getvalue())
+        self.assertIn("Exports: /share (*)", output.getvalue())
+        self.assertIn("sudo inspection declined", output.getvalue())
+
     def test_unparseable_output_is_not_reported_as_success(self) -> None:
         check = ServiceCheck("HTTP 80/tcp", "Identifying web technologies", "success", "unexpected")
         status, message = summarize_service(DetectedService(80, "tcp", "http"), (check,))
@@ -120,7 +144,7 @@ class ServiceOutputTests(unittest.TestCase):
     def test_no_exports_and_host_level_mountd_preserve_path_case(self) -> None:
         service = DetectedService(20048, "tcp", "mountd")
         empty = ServiceCheck("NFS", "Listing exports", "success", "Export list for host:")
-        self.assertEqual(summarize_service(service, (empty,)), ("success", "Host no exports listed"))
+        self.assertEqual(summarize_service(service, (empty,)), ("negative", "Host no exports listed"))
         with_export = ServiceCheck("NFS", "Listing exports", "success", "Export list for host:\n/Share *")
         self.assertEqual(summarize_service(service, (with_export,)), ("success", "Host exports: /Share (*)"))
         malformed = ServiceCheck("NFS", "Listing exports", "success", "Export list for host:\nWarning: failed")
@@ -170,7 +194,7 @@ class ServiceOutputTests(unittest.TestCase):
         )
         self.assertEqual(
             summarize_service(DetectedService(445, "tcp", "microsoft-ds"), (smb,)),
-            ("success", "No shares listed"),
+            ("negative", "No shares listed"),
         )
 
     def test_whatweb_values_with_commas_and_dns_and_smb_results(self) -> None:
@@ -186,7 +210,7 @@ class ServiceOutputTests(unittest.TestCase):
                            ";; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 1")
         self.assertEqual(
             summarize_service(DetectedService(53, "udp", "domain"), (dns,)),
-            ("success", "No SOA answer (REFUSED)"),
+            ("negative", "No SOA answer (REFUSED)"),
         )
         smb = ServiceCheck(
             "MICROSOFT-DS 445/tcp", "Listing anonymous SMB shares", "success",

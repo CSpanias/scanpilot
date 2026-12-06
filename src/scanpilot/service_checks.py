@@ -271,6 +271,7 @@ def run_service_checks(
     timeout: int,
     on_start: Callable[[str, str], None],
     on_result: Callable[[ServiceCheck], None],
+    mount_check: Callable[[str, str, int], ServiceCheck] | None = None,
 ) -> tuple[ServiceCheck, ...]:
     checks: list[ServiceCheck] = []
     host_checks: set[str] = set()
@@ -315,7 +316,7 @@ def run_service_checks(
             if exports:
                 for export, _ in exports:
                     on_start(label, f"Inspecting {export}")
-                    record(_nfs_mount_check(result.target, export, timeout))
+                    record((mount_check or _nfs_mount_check)(result.target, export, timeout))
         elif name in {"rpcbind", "nlockmgr"}:
             if "rpc" in host_checks:
                 continue

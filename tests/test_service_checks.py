@@ -1,4 +1,6 @@
 import ftplib
+import io
+import json
 import os
 import shutil
 import socket
@@ -11,7 +13,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from rich.console import Console
+
 from scanpilot.scanner import DetectedService, ScanResult
+from scanpilot.cli import _nfs_inspector
 from scanpilot.service_checks import (
     ServiceCheck, _command_check, _ftp_check, _ftp_download, _nfs_command, _nfs_mount_check,
     run_service_checks,
@@ -408,6 +413,67 @@ class ServiceCheckTests(unittest.TestCase):
             check = _nfs_mount_check("192.0.2.10", "/share", 15)
         self.assertEqual(check.status, "error")
         self.assertIn("root privileges", check.summary)
+
+    def test_nfs_sudo_authenticates_then_runs_privileged_inspection(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True)
+        pause, resume = MagicMock(), MagicMock()
+        data = {
+            "service": "NFS mount", "action": "Inspecting /share",
+            "status": "success", "details": "mount evidence", "summary": "/share: empty",
+        }
+        with (
+            patch("scanpilot.cli.sys.platform", "linux"),
+            patch("scanpilot.cli.os.geteuid", return_value=1000, create=True),
+            patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+            patch("scanpilot.cli.shutil.which", return_value="/usr/bin/sudo"),
+            patch.object(console, "input", return_value="yes"),
+            patch("scanpilot.cli.subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 0),
+                subprocess.CompletedProcess([], 0, json.dumps(data), ""),
+            ]) as run,
+        ):
+            check = _nfs_inspector(console, pause, resume)("192.0.2.10", "/share", 15)
+        self.assertEqual(check.status, "success")
+        self.assertEqual(check.details, "mount evidence")
+        self.assertEqual(run.call_args_list[0].args[0], ["/usr/bin/sudo", "-v"])
+        self.assertEqual(run.call_args_list[1].args[0][:4], ["/usr/bin/sudo", "-n", "--", sys.executable])
+        self.assertEqual(run.call_args_list[1].args[0][-3:], ["192.0.2.10", "/share", "15"])
+        pause.assert_called_once()
+        resume.assert_called_once()
+
+    def test_nfs_sudo_declined_and_authentication_failed(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True)
+        with (
+            patch("scanpilot.cli.sys.platform", "linux"),
+            patch("scanpilot.cli.os.geteuid", return_value=1000, create=True),
+            patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+            patch("scanpilot.cli.shutil.which", return_value="/usr/bin/sudo"),
+            patch.object(console, "input", side_effect=["n", "y"]),
+            patch("scanpilot.cli.subprocess.run", return_value=subprocess.CompletedProcess([], 1)) as run,
+        ):
+            inspect = _nfs_inspector(console, lambda: None, lambda: None)
+            declined = inspect("192.0.2.10", "/one", 15)
+            also_declined = inspect("192.0.2.10", "/two", 15)
+            failed = inspect("192.0.2.11", "/share", 15)
+        self.assertEqual(declined.status, "skipped")
+        self.assertEqual(also_declined.status, "skipped")
+        self.assertEqual(failed.status, "error")
+        self.assertIn("authentication failed", failed.details)
+        self.assertEqual(run.call_count, 1)
+
+    def test_nfs_sudo_is_not_attempted_without_terminal(self) -> None:
+        with (
+            patch("scanpilot.cli.sys.platform", "linux"),
+            patch("scanpilot.cli.os.geteuid", return_value=1000, create=True),
+            patch("scanpilot.cli.sys.stdin.isatty", return_value=False),
+            patch("scanpilot.cli.subprocess.run") as run,
+        ):
+            check = _nfs_inspector(Console(file=io.StringIO()), lambda: None, lambda: None)(
+                "192.0.2.10", "/share", 15
+            )
+        self.assertEqual(check.status, "error")
+        self.assertIn("interactive terminal", check.summary)
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

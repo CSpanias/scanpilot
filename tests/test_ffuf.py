@@ -1,22 +1,26 @@
 import io
+import json
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from rich.console import Console
 
-from scanpilot.cli import _build_parser, _prompt_ffuf, _run_ffuf, _web_url, main
+from scanpilot.cli import (
+    _build_parser, _ffuf_request_errors, _ffuf_results, _prompt_ffuf, _run_ffuf, _web_url, main,
+)
 from scanpilot.scanner import ScanError, ScanResult, WebService
 
 
 class FfufTests(unittest.TestCase):
-    def test_default_wordlist_is_raft_lowercase_directories(self) -> None:
+    def test_default_wordlist_is_dirbuster_medium(self) -> None:
         args = _build_parser().parse_args(["192.0.2.10"])
         self.assertEqual(
             args.wordlist,
-            Path("/usr/share/seclists/Discovery/Web-Content/raft-medium-directories-lowercase.txt"),
+            Path("/usr/share/seclists/Discovery/Web-Content/DirBuster-2007_directory-list-2.3-medium.txt"),
         )
 
     def test_run_uses_requested_options_and_saves_json(self) -> None:
@@ -34,8 +38,9 @@ class FfufTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command[command.index("-u") + 1], "https://192.0.2.10:443/FUZZ")
             self.assertEqual(command[command.index("-w") + 1], str(wordlist))
-            for flag in ("-ac", "-c", "-ic", "-recursion"):
+            for flag in ("-ac", "-ic", "-recursion"):
                 self.assertIn(flag, command)
+            self.assertEqual(run.call_args.kwargs["stderr"], subprocess.STDOUT)
             self.assertEqual(command[command.index("-recursion-depth") + 1], "3")
             self.assertEqual(command[command.index("-o") + 1], str(output))
             self.assertEqual(command[command.index("-of") + 1], "json")
@@ -65,19 +70,22 @@ class FfufTests(unittest.TestCase):
             "example.test", Path("test"), (80, 443), (), (),
             (WebService(80, "http"), WebService(443, "https")),
         )
-        console = Console(file=stdout, force_terminal=True)
+        console = Console(file=stdout, force_terminal=True, no_color=True)
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
             wordlist = Path(temp_dir) / "words.txt"
             wordlist.write_text("test\n", encoding="utf-8")
             with (
                 patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=["n", "yes"]),
+                patch.object(console, "input", side_effect=["n", "yes", ""]),
                 patch("scanpilot.cli._run_ffuf", return_value=Path("result.json")) as run,
+                patch("scanpilot.cli._ffuf_results", return_value=[("https://example.test:443/admin", 200, 123)]),
+                patch("scanpilot.cli._ffuf_request_errors", return_value=0),
             ):
                 failures = _prompt_ffuf([result], wordlist, console, Console(file=stderr))
         self.assertEqual(failures, 0)
         run.assert_called_once_with(result, WebService(443, "https"), wordlist)
-        self.assertIn("ffuf results", stdout.getvalue())
+        self.assertIn("● https://example.test:443 ffuf: 1 result(s)", stdout.getvalue())
+        self.assertIn("https://example.test:443/admin [200] 123 bytes", stdout.getvalue())
 
     def test_main_prompts_for_detected_web_service_after_scanning(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -95,15 +103,17 @@ class FfufTests(unittest.TestCase):
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
                 patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", return_value="yes") as prompt,
+                patch.object(console, "input", side_effect=["yes", ""]) as prompt,
                 patch("scanpilot.cli._run_ffuf", return_value=Path("result.json")) as run,
+                patch("scanpilot.cli._ffuf_results", return_value=[]),
+                patch("scanpilot.cli._ffuf_request_errors", return_value=0),
             ):
                 code = main(["192.0.2.10", "--output-dir", temp_dir, "--wordlist", str(wordlist)])
 
         self.assertEqual(code, 0)
-        prompt.assert_called_once()
+        self.assertEqual(prompt.call_count, 2)
         run.assert_called_once()
-        self.assertIn("http://192.0.2.10:80", str(prompt.call_args.args[0]))
+        self.assertIn("http://192.0.2.10:80", str(prompt.call_args_list[0].args[0]))
         self.assertIn("80/tcp", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 
@@ -116,14 +126,14 @@ class FfufTests(unittest.TestCase):
             wordlist.write_text("test\n", encoding="utf-8")
             with (
                 patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", return_value="y"),
+                patch.object(console, "input", side_effect=["y", ""]),
                 patch("scanpilot.cli._run_ffuf", side_effect=ScanError("ffuf not found")),
             ):
                 failures = _prompt_ffuf([result], wordlist, console, Console(file=stderr))
         self.assertEqual(failures, 1)
         self.assertIn("ffuf not found", stderr.getvalue())
 
-    def test_prompts_for_missing_wordlist_and_reuses_replacement(self) -> None:
+    def test_prompts_for_missing_wordlist_and_uses_replacement(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
         services = (WebService(80, "http"), WebService(443, "https"))
         result = ScanResult("example.test", Path("test"), (80, 443), (), (), services)
@@ -133,8 +143,10 @@ class FfufTests(unittest.TestCase):
             wordlist.write_text("test\n", encoding="utf-8")
             with (
                 patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=["y", "missing-again", str(wordlist), "y"]),
+                patch.object(console, "input", side_effect=["y", "", "missing-again", str(wordlist), "y", str(wordlist)]),
                 patch("scanpilot.cli._run_ffuf", return_value=Path("result.json")) as run,
+                patch("scanpilot.cli._ffuf_results", return_value=[]),
+                patch("scanpilot.cli._ffuf_request_errors", return_value=0),
             ):
                 failures = _prompt_ffuf([result], Path("missing"), console, Console(file=stderr))
         self.assertEqual(failures, 0)
@@ -149,7 +161,7 @@ class FfufTests(unittest.TestCase):
         console = Console(file=stdout, force_terminal=True)
         with (
             patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-            patch.object(console, "input", side_effect=["yes", ""]),
+            patch.object(console, "input", side_effect=["yes", "-"]),
             patch("scanpilot.cli._run_ffuf") as run,
         ):
             failures = _prompt_ffuf([result], Path("missing"), console, Console(file=stderr))
@@ -168,6 +180,78 @@ class FfufTests(unittest.TestCase):
             ):
                 _run_ffuf(result, WebService(80, "http"), directory / "missing.txt")
             run.assert_not_called()
+
+    def test_ffuf_json_is_parsed_and_invalid_output_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            output = Path(temp_dir) / "results.json"
+            output.write_text(json.dumps({"results": [
+                {"url": "https://example.test/admin", "status": 403, "length": 42}
+            ]}), encoding="utf-8")
+            self.assertEqual(_ffuf_results(output), [("https://example.test/admin", 403, 42)])
+            output.write_text('{"results": [{}]}', encoding="utf-8")
+            with self.assertRaisesRegex(ScanError, "invalid result entry"):
+                _ffuf_results(output)
+
+    def test_ffuf_request_errors_are_reported_with_results(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        console = Console(file=stdout, force_terminal=True, no_color=True)
+        result = ScanResult("example.test", Path("test"), (80,), (), (), (WebService(80, "http"),))
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            wordlist = Path(temp_dir) / "words.txt"
+            wordlist.write_text("test\n", encoding="utf-8")
+            output = Path(temp_dir) / "ffuf-http-80.json"
+            output.write_text(json.dumps({"results": [
+                {"url": "http://example.test:80/admin", "status": 200, "length": 123}
+            ]}), encoding="utf-8")
+            output.with_suffix(".log").write_text(
+                ":: Progress: [1/2] :: Errors: 0 ::\n:: Progress: [2/2] :: Errors: 1 ::\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(_ffuf_request_errors(output), 1)
+            with (
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=["y", ""]),
+                patch("scanpilot.cli._run_ffuf", return_value=output),
+            ):
+                failures = _prompt_ffuf([result], wordlist, console, Console(file=stderr))
+        self.assertEqual(failures, 1)
+        self.assertIn("! http://example.test:80 ffuf: 1 result(s)", stdout.getvalue())
+        self.assertIn("1 request error(s)", stdout.getvalue())
+        self.assertIn("http://example.test:80/admin [200] 123 bytes", stdout.getvalue())
+
+    def test_first_scan_runs_while_prompting_for_second(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        services = (WebService(80, "http"), WebService(443, "https"))
+        result = ScanResult("example.test", Path("test"), (80, 443), (), (), services)
+        console = Console(file=io.StringIO(), force_terminal=True)
+
+        def fake_run(*args):
+            started.set()
+            if not release.wait(5):
+                raise ScanError("second prompt was not reached")
+            return Path("result.json")
+
+        answers = iter(["y", "", "n"])
+
+        def prompt(_):
+            answer = next(answers)
+            if answer == "n":
+                self.assertTrue(started.wait(5))
+                release.set()
+            return answer
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            wordlist = Path(temp_dir) / "words.txt"
+            wordlist.write_text("test\n", encoding="utf-8")
+            with (
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=prompt),
+                patch("scanpilot.cli._run_ffuf", side_effect=fake_run),
+                patch("scanpilot.cli._ffuf_results", return_value=[]),
+                patch("scanpilot.cli._ffuf_request_errors", return_value=0),
+            ):
+                self.assertEqual(_prompt_ffuf([result], wordlist, console, Console(file=io.StringIO())), 0)
 
 
 if __name__ == "__main__":

@@ -650,8 +650,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     console.print(Text(f"ScanPilot {__version__}", style="bold cyan"))
-    console.print()
     if args.udp and os.name != "nt":
+        console.print()
         errors.print(
             Text.assemble(
                 ("[!]", "yellow"),
@@ -659,7 +659,6 @@ def main(argv: list[str] | None = None) -> int:
                 "Nmap errors will be recorded in each target's scanpilot.log.",
             )
         )
-        console.print()
     _print_section(console, "Scan Configuration")
     console.print(Text.assemble(("[*]", "cyan"), f" {len(targets)} target(s)"))
     console.print(Text.assemble(("[*]", "cyan"), f" Evidence directory: {run_directory}"))

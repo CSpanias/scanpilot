@@ -306,7 +306,7 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertIn("192.0.2.10: Full TCP port scan", stdout.getvalue())
         self.assertIn("22/tcp", stdout.getvalue())
         self.assertIn("1 completed, 0 failed", stdout.getvalue())
-        self.assertIn(f"ScanPilot {__version__}", stdout.getvalue())
+        self.assertTrue(stdout.getvalue().startswith(f"ScanPilot {__version__}\n\n[Scan Configuration]"))
         self.assertIn("[Scan Configuration]\n\n[*] 1 target(s)", stdout.getvalue())
         self.assertRegex(
             stdout.getvalue(), r"Evidence directory:[\s\S]*?\[Scan Progress\]\n\n\[\*\] 192\.0\.2\.10:"

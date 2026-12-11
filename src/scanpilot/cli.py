@@ -12,7 +12,7 @@ from pathlib import Path
 from textwrap import dedent
 from typing import Callable, Literal
 
-from rich.console import Console
+from rich.console import Console, Group
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -22,6 +22,7 @@ from rich.progress import (
     TimeElapsedColumn,
 )
 from rich.text import Text
+from rich.table import Table
 from rich_argparse import RawDescriptionRichHelpFormatter
 
 from . import __version__
@@ -173,24 +174,39 @@ def _compact_output(value: str, limit: int = 240) -> str:
 
 def _print_ports(target: str, discovery: PortDiscovery, console: Console) -> None:
     protocol = discovery.protocol.upper()
-    text = Text()
-    text.append(f"\n[{target} | {protocol} Open Ports]\n\n", style="bold cyan")
+    title = f"{protocol} Port Discovery" if discovery.ambiguous else f"{protocol} Open Ports"
+    heading = Text(f"\n[{target} | {title}]\n", style="bold cyan")
     if discovery.services:
-        text.append("Service names are unverified Nmap port-based hints.\n", style="dim")
-        for item in discovery.services:
-            service = item.service
-            text.append(f"  {service.port}/{service.protocol:<3}  {_compact_output(service.name)}\n")
+        description = Text("Service names are unverified Nmap port-based hints.", style="dim")
     else:
-        text.append(f"  No confirmed open {protocol} ports.\n")
+        description = Text(f"No confirmed open {protocol} ports.")
+
+    if not discovery.services and not discovery.ambiguous:
+        console.print(Group(heading, description, Text("")))
+        return
+
+    table = Table()
+    table.add_column("Port", style="cyan")
+    table.add_column("State")
+    table.add_column("Service")
+    for item in discovery.services:
+        service = item.service
+        table.add_row(
+            f"{service.port}/{service.protocol}", Text("open", style="green"),
+            Text(_compact_output(service.name)),
+        )
     for port in discovery.ambiguous:
-        text.append(f"  {port}/udp  open|filtered (ambiguous)\n", style="yellow")
-    console.print(text, end="")
+        table.add_row(f"{port}/udp", Text("open|filtered (ambiguous)", style="yellow"), "-")
+    console.print(Group(heading, description, table, Text("")))
 
 
 def _print_services(target: str, detection: ServiceDetection, console: Console) -> None:
     protocol = detection.protocol.upper()
-    text = Text()
-    text.append(f"\n[{target} | {protocol} Version and Default Scripts]\n\n", style="bold cyan")
+    heading = Text(f"\n[{target} | {protocol} Version and Default Scripts]\n", style="bold cyan")
+    table = Table()
+    table.add_column("Port", style="cyan")
+    table.add_column("Service / Script")
+    table.add_column("Version / Output", max_width=100, overflow="fold")
     for item in detection.services:
         service = item.service
         name = _compact_output(service.name)
@@ -198,19 +214,30 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
             name += " (TLS)"
         if item.guessed:
             name += " (port-based guess)"
-        version = f"  {_compact_output(item.version)}" if item.version else ""
-        text.append(f"  {service.port}/{service.protocol:<3}  {name}{version}\n")
+        table.add_row(
+            f"{service.port}/{service.protocol}", Text(name),
+            Text(_compact_output(item.version) or "-"),
+        )
         for script in item.scripts:
-            text.append(f"    {_compact_output(script.name)}: {_compact_output(script.output) or '(no output)'}\n")
+            table.add_row(
+                "", Text(f"Script: {_compact_output(script.name)}"),
+                Text(_compact_output(script.output) or "(no output)"),
+            )
     for port in detection.missing_ports:
-        text.append(f"  {port}/{detection.protocol}: not reported open in service scan\n", style="yellow")
+        table.add_row(
+            f"{port}/{detection.protocol}", "-",
+            Text("Not reported open in service scan", style="yellow"),
+        )
     for script in detection.host_scripts:
-        text.append(f"  Host {_compact_output(script.name)}: {_compact_output(script.output) or '(no output)'}\n")
-    text.append(
-        f"  Script output may be abbreviated; full output: {detection.protocol}-services.nmap / .xml\n",
+        table.add_row(
+            "Host", Text(f"Script: {_compact_output(script.name)}"),
+            Text(_compact_output(script.output) or "(no output)"),
+        )
+    note = Text(
+        f"Script output may be abbreviated; full output: {detection.protocol}-services.nmap / .xml",
         style="dim",
     )
-    console.print(text, end="")
+    console.print(Group(heading, table, note, Text("")))
 
 
 def _print_result(result: ScanResult, console: Console) -> None:

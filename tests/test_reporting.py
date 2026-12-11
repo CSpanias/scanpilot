@@ -256,6 +256,35 @@ class ServiceOutputTests(unittest.TestCase):
         self.assertEqual(status, "error")
         self.assertIn("empty username and password: access denied", message)
 
+    def test_smb_shares_followed_immediately_by_workgroup_messages(self) -> None:
+        service = DetectedService(445, "tcp", "netbios-ssn")
+        for footer in (
+            "Reconnecting with SMB1 for workgroup listing.\nAnonymous login successful\n",
+            "SMB1 disabled -- no workgroup available\n",
+        ):
+            check = ServiceCheck(
+                "NETBIOS-SSN 445/tcp", "Listing shares", "success",
+                "Anonymous login successful\n\n"
+                "Sharename       Type      Comment\n---------       ----      -------\n"
+                "print$          Disk      Printer Drivers\n"
+                "tmp             Disk      oh noes!\n"
+                "opt             Disk\n"
+                "IPC$            IPC       IPC Service\n"
+                "ADMIN$          IPC       IPC Service\n"
+                f"{footer}\nServer Comment\n--------- -------\n",
+            )
+            status, details = summarize_service(service, (check,))
+            self.assertEqual(status, "success")
+            self.assertIn(
+                "Shares: print$ (Disk), tmp (Disk), opt (Disk), IPC$ (IPC), ADMIN$ (IPC)",
+                details,
+            )
+        malformed = ServiceCheck(
+            "NETBIOS-SSN 445/tcp", "Listing shares", "success",
+            "Sharename Type Comment\n--------- ---- -------\npublic Disk\nunexpected row\n",
+        )
+        self.assertEqual(summarize_service(service, (malformed,))[0], "error")
+
 
 if __name__ == "__main__":
     unittest.main()

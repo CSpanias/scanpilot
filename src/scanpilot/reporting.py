@@ -96,6 +96,11 @@ def _smb_summary(output: str) -> str | None:
             if separator_seen:
                 break
             continue
+        if separator_seen and stripped in {
+            "Reconnecting with SMB1 for workgroup listing.",
+            "SMB1 disabled -- no workgroup available",
+        }:
+            break
         if re.match(r"^-+\s+-+", stripped):
             separator_seen = True
             continue

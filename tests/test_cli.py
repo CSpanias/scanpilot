@@ -9,12 +9,32 @@ from unittest.mock import patch
 from rich.console import Console
 
 from scanpilot import __version__
-from scanpilot.cli import _new_run_directory, main
+from scanpilot.cli import _build_parser, _new_run_directory, main
 from scanpilot.scanner import DetectedService, HostDiscovery, ScanError, ScanResult
 from scanpilot.service_checks import ServiceCheck
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_help_shows_grouped_options_defaults_and_examples(self) -> None:
+        help_text = _build_parser().format_help()
+        for expected in (
+            "Scan Options:", "Output And Tools:", "Examples:",
+            "--targets-file", "--udp-top-ports", "--jobs", "--timeout", "--timing",
+            "--output-dir", "--nmap", "--wordlist", "--version",
+            "default: 100", "default: 1200", "scanpilot 192.0.2.10",
+        ):
+            self.assertIn(expected, help_text)
+        self.assertNotIn("\x1b[", help_text)
+
+    def test_help_does_not_change_target_validation(self) -> None:
+        parser = _build_parser()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            parser.parse_args([])
+        self.assertEqual(exc.exception.code, 2)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            parser.parse_args(["192.0.2.10", "-iL", "targets.txt"])
+        self.assertEqual(exc.exception.code, 2)
+
     def test_discovery_results_are_shown_before_port_scan(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
 
@@ -155,12 +175,13 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertIn("192.0.2.10: Full TCP port scan", stdout.getvalue())
         self.assertIn("22/tcp", stdout.getvalue())
         self.assertIn("1 completed, 0 failed", stdout.getvalue())
-        self.assertIn(f"ScanPilot {__version__}\n\n[*] 1 target(s)", stdout.getvalue())
+        self.assertIn(f"ScanPilot {__version__}", stdout.getvalue())
+        self.assertIn("[Scan Configuration]\n\n[*] 1 target(s)", stdout.getvalue())
         self.assertRegex(
-            stdout.getvalue(), r"Evidence directory:[\s\S]*?\n\n\[\*\] 192\.0\.2\.10:"
+            stdout.getvalue(), r"Evidence directory:[\s\S]*?\[Scan Progress\]\n\n\[\*\] 192\.0\.2\.10:"
         )
-        self.assertIn("Full TCP port scan\n\n", stdout.getvalue())
-        self.assertIn("\n\n[+] Finished:", stdout.getvalue())
+        self.assertIn("[192.0.2.10]", stdout.getvalue())
+        self.assertIn("[Scan Summary]\n\n[+] Finished:", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 
     def test_udp_warning_follows_heading(self) -> None:
@@ -193,7 +214,7 @@ class ConsoleOutputTests(unittest.TestCase):
                 f"ScanPilot {__version__}\n\n[!] UDP scanning may require"
             )
         )
-        self.assertRegex(output.getvalue(), r"scanpilot\.log\.\n\n\[\*\] 1 target\(s\)")
+        self.assertRegex(output.getvalue(), r"scanpilot\.log\.[\s\S]*\[Scan Configuration\]\n\n\[\*\] 1 target\(s\)")
         for phase in (
             "Full TCP port scan",
             "TCP service detection",

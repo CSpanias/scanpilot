@@ -34,6 +34,8 @@ scanpilot -iL targets.txt --udp --udp-top-ports 100
 
 Target-list files accept one IP address or hostname per line. Blank lines and lines beginning with `#` are ignored; inline comments are supported. Invalid entries stop the run rather than being silently skipped.
 
+Run `scanpilot --help` for grouped options, defaults and examples. Terminal output uses the same coloured status markers and section headings as the other assessment tools; redirected output remains readable without terminal formatting.
+
 ### Options
 
 | Option | Default | Description |

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 from typing import Callable, Literal
 
 from rich.console import Console
@@ -21,6 +22,7 @@ from rich.progress import (
     TimeElapsedColumn,
 )
 from rich.text import Text
+from rich_argparse import RawDescriptionRichHelpFormatter
 
 from . import __version__
 from .scanner import (
@@ -51,33 +53,66 @@ def _positive_int(value: str) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="scanpilot",
-        description="A cautious Nmap wrapper for authorized labs.",
-        epilog="Only scan systems you are authorized to assess.",
+        description="Scan authorised targets and collect service evidence.",
+        formatter_class=RawDescriptionRichHelpFormatter,
+        epilog=dedent("""\
+            Examples:
+              scanpilot 192.0.2.10
+              scanpilot app.example.test --udp
+              scanpilot -iL targets.txt --jobs 2
+              scanpilot -iL targets.txt --udp --udp-top-ports 100
+
+            Only scan systems you are authorised to assess.
+        """),
     )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    targets = parser.add_mutually_exclusive_group(required=True)
-    targets.add_argument("target", nargs="?", help="single IP address or hostname")
-    targets.add_argument("-iL", "--targets-file", type=Path, help="one target per line")
-    parser.add_argument("--udp", action="store_true", help="also scan selected UDP ports")
     parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {__version__}",
+        help="Show the installed version and exit",
+    )
+    targets = parser.add_mutually_exclusive_group(required=True)
+    targets.add_argument("target", nargs="?", help="Single IP address or hostname")
+    targets.add_argument(
+        "-iL", "--targets-file", type=Path,
+        help="File containing one target per line, instead of a positional target",
+    )
+    scan = parser.add_argument_group("scan options")
+    scan.add_argument("--udp", action="store_true", help="Also scan selected UDP ports")
+    scan.add_argument(
         "--udp-top-ports",
         type=int,
         choices=(20, 100, 1000),
         default=100,
-        help="number of common UDP ports to check when --udp is enabled (default: 100)",
+        help="Common UDP ports to check when --udp is enabled (default: 100)",
     )
-    parser.add_argument("--jobs", type=_positive_int, choices=range(1, 5), default=1)
-    parser.add_argument("--timeout", type=_positive_int, default=1200)
-    parser.add_argument("--timing", type=int, choices=(2, 3, 4), default=3)
-    parser.add_argument("--output-dir", type=Path, default=Path("scans"))
-    parser.add_argument("--nmap", default="nmap", help="Nmap executable or path")
-    parser.add_argument(
+    scan.add_argument(
+        "--jobs", type=_positive_int, choices=range(1, 5), default=1,
+        help="Maximum simultaneous targets (default: 1)",
+    )
+    scan.add_argument(
+        "--timeout", type=_positive_int, default=1200, metavar="SECONDS",
+        help="Per-Nmap-command timeout in seconds (default: 1200)",
+    )
+    scan.add_argument(
+        "--timing", type=int, choices=(2, 3, 4), default=3,
+        help="Nmap timing template (default: 3)",
+    )
+    output = parser.add_argument_group("output and tools")
+    output.add_argument(
+        "--output-dir", type=Path, default=Path("scans"), metavar="DIR",
+        help="Parent directory for evidence (default: scans)",
+    )
+    output.add_argument("--nmap", default="nmap", help="Nmap executable or path (default: nmap)")
+    output.add_argument(
         "--wordlist",
         type=Path,
         default=Path("/usr/share/seclists/Discovery/Web-Content/DirBuster-2007_directory-list-2.3-medium.txt"),
-        help="wordlist for optional ffuf scans",
+        help="Wordlist for optional ffuf scans (default: SecLists DirBuster medium)",
     )
     return parser
+
+
+def _print_section(console: Console, title: str) -> None:
+    console.print(Text(f"\n[{title}]\n", style="bold cyan"))
 
 
 def _get_targets(args: argparse.Namespace) -> list[str]:
@@ -121,8 +156,7 @@ def _scan_one(
 
 
 def _print_result(result: ScanResult, console: Console) -> None:
-    console.print()
-    console.print(Text(result.target, style="bold cyan"))
+    _print_section(console, result.target)
     console.print(Text.assemble(("[*]", "cyan"), f" Evidence: {result.directory}"))
 
 
@@ -370,6 +404,7 @@ def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, er
     ]
     if not web_targets:
         return 0
+    _print_section(console, "Web Enumeration")
     if not sys.stdin.isatty() or not console.is_terminal:
         errors.print(
             Text.assemble(
@@ -482,9 +517,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         console.print()
+    _print_section(console, "Scan Configuration")
     console.print(Text.assemble(("[*]", "cyan"), f" {len(targets)} target(s)"))
     console.print(Text.assemble(("[*]", "cyan"), f" Evidence directory: {run_directory}"))
-    console.print()
+    _print_section(console, "Scan Progress")
     failures = 0
     check_failures = 0
     discovery_errors: queue.SimpleQueue[str] = queue.SimpleQueue()
@@ -571,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
         summary += f" Service check errors: {check_failures}."
     if ffuf_failures:
         summary += f" ffuf failures: {ffuf_failures}."
-    console.print()
+    _print_section(console, "Scan Summary")
     console.print(
         Text.assemble(
             ("[!]" if has_errors else "[+]", style),

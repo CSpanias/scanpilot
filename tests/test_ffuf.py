@@ -62,6 +62,7 @@ class FfufTests(unittest.TestCase):
             )
         self.assertEqual(failures, 0)
         run.assert_not_called()
+        self.assertIn("[Web Enumeration]", stdout.getvalue())
         self.assertIn("skipped in non-interactive mode", stderr.getvalue())
 
     def test_prompt_runs_only_for_accepted_services(self) -> None:
@@ -216,7 +217,7 @@ class FfufTests(unittest.TestCase):
                 failures = _prompt_ffuf([result], wordlist, console, Console(file=stderr))
         self.assertEqual(failures, 1)
         self.assertIn("! http://example.test:80 ffuf: 1 result(s)", stdout.getvalue())
-        self.assertIn("1 request error(s)", stdout.getvalue())
+        self.assertRegex(stdout.getvalue(), r"1 request\s+error\(s\)")
         self.assertIn("http://example.test:80/admin [200] 123 bytes", stdout.getvalue())
 
     def test_first_scan_runs_while_prompting_for_second(self) -> None:

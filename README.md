@@ -69,7 +69,7 @@ For each target, ScanPilot:
 4. If `--udp` is enabled, scans the selected common UDP ports, immediately displays the results, then runs `-sC -sV` only on UDP ports reported `open` and displays the results.
 5. Reports `open|filtered` UDP ports separately as ambiguous, not confirmed open.
 6. Runs unauthenticated service checks and displays their results.
-7. After scanning, prompts to run ffuf for each HTTP or HTTPS service identified by Nmap.
+7. After scanning, prompts to run ffuf for each HTTP or HTTPS service identified by Nmap, except WinRM-related ports 5985, 5986 and 47001.
 8. After service checks and web enumeration finish, offers optional recursive downloads for successful FTP logins.
 
 The terminal shows per-target scan phases and concise results for each port, with an overall progress bar in interactive terminals. A red dot marks information found automatically, a green check marks a negative result, and a yellow exclamation mark indicates a skipped or failed check requiring attention. Checks include WhatWeb technology fingerprints; FTP logins using `anonymous` and, if rejected, `ftp`; NFS exports; registered RPC services; DNS root SOA queries; SMB share listing with an empty username and password; and unauthenticated Redis PING. SMB is checked separately on each detected SMB TCP port; the server may map empty credentials to a guest account. NFS and RPC checks run once per host. SSH and database logins requiring credentials, FTPS and unsupported services are reported as skipped. Full tool output is saved in `service-checks.txt` in the target's evidence folder. Missing tools, failures, timeouts and unrecognized output are reported explicitly and result in a nonzero exit status.

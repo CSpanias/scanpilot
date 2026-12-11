@@ -16,6 +16,32 @@ from scanpilot.scanner import ScanError, ScanResult, WebService
 
 
 class FfufTests(unittest.TestCase):
+    def test_ffuf_skips_winrm_port_but_prompts_for_other_http_services(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        console = Console(file=stdout, force_terminal=True, no_color=True)
+        result = ScanResult(
+            "netmon", Path("test"), (80, 5985, 5986, 47001), (), (),
+            (WebService(80, "http"), WebService(5985, "http"),
+             WebService(5986, "https"), WebService(47001, "http")),
+        )
+        with (
+            patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+            patch.object(console, "input", return_value="n") as prompt,
+            patch("scanpilot.cli._run_ffuf") as run,
+        ):
+            failures = _prompt_ffuf([result], Path("words"), console, Console(file=stderr))
+        self.assertEqual(failures, 0)
+        prompt.assert_called_once()
+        self.assertIn("http://netmon:80", str(prompt.call_args.args[0]))
+        run.assert_not_called()
+
+    def test_winrm_port_alone_does_not_prompt(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True)
+        result = ScanResult("netmon", Path("test"), (5985,), (), (), (WebService(5985, "http"),))
+        with patch.object(console, "input") as prompt:
+            self.assertEqual(_prompt_ffuf([result], Path("words"), console, Console(file=io.StringIO())), 0)
+        prompt.assert_not_called()
+
     def test_default_wordlist_is_dirbuster_medium(self) -> None:
         args = _build_parser().parse_args(["192.0.2.10"])
         self.assertEqual(

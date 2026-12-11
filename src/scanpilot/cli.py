@@ -544,6 +544,7 @@ def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, er
         (result, service)
         for result in results
         for service in result.web_services
+        if service.port not in {5985, 5986, 47001}
     ]
     if not web_targets:
         return 0

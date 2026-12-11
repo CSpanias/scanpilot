@@ -39,7 +39,7 @@ from .scanner import (
     target_directory_name,
 )
 from .reporting import summarize_service
-from .service_checks import ServiceCheck, _nfs_mount_check, run_service_checks
+from .service_checks import ServiceCheck, _ftp_download, _nfs_mount_check, run_service_checks
 from .targets import TargetError, load_targets, validate_target
 
 
@@ -253,9 +253,16 @@ def _print_checks(
     on_start: Callable[[str, str], None],
     mount_check: Callable[[str, str, int], ServiceCheck] | None = None,
     before_output: Callable[[], None] = lambda: None,
+    pending_ftp: list[tuple[ScanResult, ServiceCheck]] | None = None,
 ) -> int:
     console.print()
     checks = run_service_checks(result, min(timeout, 15), on_start, lambda _: None, mount_check)
+    if pending_ftp is not None:
+        pending_ftp.extend(
+            (result, check) for check in checks
+            if check.status == "success" and check.username is not None
+            and check.service.startswith("FTP ")
+        )
     before_output()
     failures = sum(check.status == "error" for check in checks)
     if checks:
@@ -335,6 +342,57 @@ def _print_checks(
     if (result.directory / "udp-ports.xml").exists() and not result.udp_open:
         console.print(Text("No confirmed open UDP ports.", style="dim"))
     failures += len(parse_errors)
+    return failures
+
+
+def _prompt_ftp_downloads(
+    pending: list[tuple[ScanResult, ServiceCheck]], timeout: int,
+    console: Console, errors: Console,
+) -> int:
+    if not pending:
+        return 0
+    _print_section(console, "Optional FTP Downloads")
+    if not sys.stdin.isatty() or not console.is_terminal:
+        errors.print(Text.assemble(
+            ("[!]", "yellow"), " FTP download prompts skipped in non-interactive mode."
+        ))
+        return 0
+    failures = 0
+    for result, login in pending:
+        port = int(login.service.split()[1].split("/")[0])
+        while True:
+            try:
+                answer = console.input(Text(
+                    f"Download all accessible FTP files from {result.target}:{port} "
+                    "(no total time or size limit)? [y/N]: "
+                )).strip().lower()
+            except EOFError:
+                errors.print(Text.assemble(("[-]", "red"), " Input ended; FTP downloads skipped."))
+                return failures + 1
+            if answer in {"", "n", "no", "y", "yes"}:
+                break
+            console.print(Text("Please enter y or n.", style="yellow"))
+        if answer not in {"y", "yes"}:
+            continue
+        console.print(Text.assemble(
+            ("[*]", "cyan"), f" Downloading FTP files from {result.target}:{port}"
+        ))
+        if login.username is None:
+            raise ValueError("FTP download requires a successful login identity")
+        check = _ftp_download(result.target, port, login.username, result.directory, min(timeout, 15))
+        if check.status == "error":
+            failures += 1
+        destination = errors if check.status == "error" else console
+        destination.print(Text.assemble(
+            ("[-]", "red") if check.status == "error" else ("[+]", "green"),
+            f" {_compact_output(check.summary or check.details, 1000)}",
+        ))
+        try:
+            with (result.directory / "service-checks.txt").open("a", encoding="utf-8") as evidence:
+                evidence.write(f"\n{check.service}: {check.action} [{check.status}]\n{check.details}\n")
+        except OSError as exc:
+            failures += 1
+            errors.print(Text.assemble(("[-]", "red"), f" Cannot save FTP download evidence: {exc}"))
     return failures
 
 
@@ -610,6 +668,7 @@ def main(argv: list[str] | None = None) -> int:
     check_failures = 0
     discovery_errors: queue.SimpleQueue[str] = queue.SimpleQueue()
     completed_results: list[ScanResult] = []
+    pending_ftp: list[tuple[ScanResult, ServiceCheck]] = []
     with Progress(
         SpinnerColumn(),
         TextColumn("{task.description}", style="cyan", markup=False),
@@ -675,6 +734,7 @@ def main(argv: list[str] | None = None) -> int:
                     lambda service, action: progress.update(task, description=f"{target}: {action}"),
                     inspect_nfs,
                     progress.stop,
+                    pending_ftp,
                 )
                 progress.update(task, description="Targets")
                 progress.start()
@@ -685,8 +745,9 @@ def main(argv: list[str] | None = None) -> int:
                 progress.advance(task)
 
     ffuf_failures = _prompt_ffuf(completed_results, args.wordlist, console, errors)
+    ftp_failures = _prompt_ftp_downloads(pending_ftp, args.timeout, console, errors)
     discovery_error_count = discovery_errors.qsize()
-    has_errors = failures or discovery_error_count or check_failures or ffuf_failures
+    has_errors = failures or discovery_error_count or check_failures or ffuf_failures or ftp_failures
     style = "yellow" if has_errors else "green"
     summary = f" Finished: {len(targets) - failures} completed, {failures} failed."
     if discovery_error_count:
@@ -695,6 +756,8 @@ def main(argv: list[str] | None = None) -> int:
         summary += f" Service check errors: {check_failures}."
     if ffuf_failures:
         summary += f" ffuf failures: {ffuf_failures}."
+    if ftp_failures:
+        summary += f" FTP download errors: {ftp_failures}."
     _print_section(console, "Scan Summary")
     console.print(
         Text.assemble(

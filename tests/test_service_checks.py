@@ -18,12 +18,44 @@ from rich.console import Console
 from scanpilot.scanner import DetectedService, ScanResult
 from scanpilot.cli import _nfs_inspector
 from scanpilot.service_checks import (
-    ServiceCheck, _command_check, _ftp_check, _ftp_download, _nfs_command, _nfs_mount_check,
+    ServiceCheck, _command_check, _ftp_check, _ftp_download, _ftp_listing, _nfs_command, _nfs_mount_check,
     run_service_checks,
 )
 
 
 class ServiceCheckTests(unittest.TestCase):
+    def test_ftp_lists_root_and_continues_without_downloading(self) -> None:
+        client = MagicMock()
+        client.retrlines.side_effect = lambda command, callback: [callback(f"entry-{i}") for i in range(8)]
+        result = ScanResult(
+            "192.0.2.10", Path("test"), (21, 22), (), (), (),
+            (DetectedService(21, "tcp", "ftp"), DetectedService(22, "tcp", "ssh")),
+        )
+        login = ServiceCheck("FTP 21/tcp", "Login", "success", "accepted", username="ftp")
+        with (
+            patch("scanpilot.service_checks._ftp_check", return_value=login),
+            patch("scanpilot.service_checks.ftplib.FTP", return_value=client),
+            patch("scanpilot.service_checks._ftp_download") as download,
+        ):
+            checks = run_service_checks(result, 10, lambda *_: None, lambda _: None)
+        download.assert_not_called()
+        client.login.assert_called_once_with("ftp", "anonymous@")
+        client.retrlines.assert_called_once()
+        self.assertIn("entry-7", checks[1].details)
+        self.assertNotIn("entry-7", checks[1].summary)
+        self.assertIn("3 more entries", checks[1].summary)
+        self.assertEqual(checks[-1].service, "SSH 22/tcp")
+        client.close.assert_called_once()
+
+    def test_ftp_listing_failure_is_explicit(self) -> None:
+        client = MagicMock()
+        client.retrlines.side_effect = ftplib.error_perm("550 denied")
+        with patch("scanpilot.service_checks.ftplib.FTP", return_value=client):
+            check = _ftp_listing("192.0.2.10", 21, "anonymous", 10)
+        self.assertEqual(check.status, "error")
+        self.assertIn("550 denied", check.details)
+        client.close.assert_called_once()
+
     def test_smb_checks_each_port_with_empty_credentials(self) -> None:
         services = (
             DetectedService(139, "tcp", "netbios-ssn"),
@@ -207,8 +239,8 @@ class ServiceCheckTests(unittest.TestCase):
                     "127.0.0.1", Path(temp), (port,), (), (), (),
                     (DetectedService(port, "tcp", "ftp"),),
                 )
-                checks = run_service_checks(result, 5, lambda *_: None, lambda _: None)
-                self.assertEqual(checks[-1].status, "success", checks[-1].details)
+                check = _ftp_download("127.0.0.1", port, "anonymous", Path(temp), 5)
+                self.assertEqual(check.status, "success", check.details)
                 self.assertEqual((Path(temp) / f"ftp-{port}" / "top.txt").read_text(), "top")
                 self.assertEqual((Path(temp) / f"ftp-{port}" / "nested" / "deep.txt").read_text(), "deep")
             finally:

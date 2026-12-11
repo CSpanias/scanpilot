@@ -148,6 +148,11 @@ def summarize_service(
         )
         if download is not None:
             return download.status, f"{check.details} {download.summary or download.details}"
+        listing = next(
+            (item for item in checks if item.service == f"FTP listing {service.port}/tcp"), None
+        )
+        if listing is not None:
+            return listing.status, f"{check.details} {listing.summary or listing.details}"
     if name.startswith("http"):
         summary = _whatweb_summary(check.details)
     elif name == "nfs" or host_exports:

@@ -9,7 +9,9 @@ from unittest.mock import patch
 from rich.console import Console
 
 from scanpilot import __version__
-from scanpilot.cli import _build_parser, _new_run_directory, _print_ports, _print_services, main
+from scanpilot.cli import (
+    _build_parser, _new_run_directory, _print_ports, _print_services, _prompt_ftp_downloads, main,
+)
 from scanpilot.scanner import (
     DetectedService, HostDiscovery, NmapScript, PortDiscovery, ScanError, ScanResult,
     ServiceDetection, ServiceObservation,
@@ -18,6 +20,54 @@ from scanpilot.service_checks import ServiceCheck
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_ftp_downloads_require_interactive_confirmation_and_save_result(self) -> None:
+        login = ServiceCheck("FTP 21/tcp", "Login", "success", "accepted", username="ftp")
+        for interactive, answer, expected in ((False, "y", 0), (True, "n", 0), (True, "y", 1)):
+            with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+                result = ScanResult("192.0.2.10", Path(temp_dir), (21,), (), ())
+                console = Console(file=io.StringIO(), force_terminal=interactive)
+                with (
+                    patch("scanpilot.cli.sys.stdin.isatty", return_value=interactive),
+                    patch.object(console, "input", return_value=answer),
+                    patch("scanpilot.cli._ftp_download", return_value=ServiceCheck(
+                        "FTP download 21/tcp", "Downloading files", "error", "partial files retained",
+                    )) as download,
+                ):
+                    failures = _prompt_ftp_downloads(
+                        [(result, login)], 1200, console, Console(file=io.StringIO())
+                    )
+                self.assertEqual(download.call_count, expected)
+                self.assertEqual(failures, expected)
+                if expected:
+                    download.assert_called_once_with(result.target, 21, "ftp", result.directory, 15)
+                    self.assertIn("partial files retained", (result.directory / "service-checks.txt").read_text())
+
+    def test_ftp_downloads_are_deferred_until_checks_and_ffuf_complete(self) -> None:
+        events = []
+        login = ServiceCheck("FTP 21/tcp", "Login", "success", "accepted", username="anonymous")
+
+        def fake_scan(*, target, directory, **kwargs):
+            directory.mkdir(parents=True)
+            return ScanResult(target, directory, (21,), (), (), (), (DetectedService(21, "tcp", "ftp"),))
+
+        def checks(*args):
+            events.append("checks")
+            return (login,)
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                patch("scanpilot.cli.run_service_checks", side_effect=checks),
+                patch("scanpilot.cli._prompt_ffuf", side_effect=lambda *args: events.append("ffuf") or 0),
+                patch("scanpilot.cli._prompt_ftp_downloads", side_effect=lambda *args: events.append("ftp") or 0) as prompt,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                code = main(["192.0.2.10", "--output-dir", temp_dir])
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["checks", "ffuf", "ftp"])
+        self.assertEqual(prompt.call_args.args[0][0][1], login)
+
     def test_discovery_and_nmap_results_are_visible_before_service_checks(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
         service = DetectedService(21, "tcp", "ftp")

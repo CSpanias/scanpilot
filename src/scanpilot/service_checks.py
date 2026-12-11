@@ -197,6 +197,25 @@ def _ftp_check(target: str, service: DetectedService, timeout: int) -> ServiceCh
     return ServiceCheck(label, action, "negative", "\n".join(denied))
 
 
+def _ftp_listing(target: str, port: int, username: str, timeout: int) -> ServiceCheck:
+    label, action = f"FTP listing {port}/tcp", "Listing top-level entries"
+    client = ftplib.FTP()
+    lines: list[str] = []
+    try:
+        client.connect(target, port, timeout=timeout)
+        client.login(username, "anonymous@")
+        client.retrlines("LIST", lines.append)
+    except (ftplib.Error, OSError, EOFError, UnicodeError) as exc:
+        message = f"FTP listing failed: {exc}"
+        return ServiceCheck(label, action, "error", message, message)
+    finally:
+        client.close()
+    summary = "Top-level listing: " + ("; ".join(lines[:5]) if lines else "empty")
+    if len(lines) > 5:
+        summary += f"; {len(lines) - 5} more entries; see service-checks.txt"
+    return ServiceCheck(label, action, "success", "\n".join(lines) or "Empty directory.", summary)
+
+
 def _ftp_download(
     target: str, port: int, username: str, directory: Path, timeout: int
 ) -> ServiceCheck:
@@ -302,8 +321,8 @@ def run_service_checks(
             check = _ftp_check(result.target, service, timeout)
             record(check)
             if check.status == "success" and check.username is not None:
-                on_start(label, "Downloading files")
-                record(_ftp_download(result.target, port, check.username, result.directory, timeout))
+                on_start(label, "Listing top-level entries")
+                record(_ftp_listing(result.target, port, check.username, timeout))
         elif name in {"nfs", "mountd"}:
             if "nfs" in host_checks:
                 continue

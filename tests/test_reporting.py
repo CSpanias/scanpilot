@@ -180,6 +180,19 @@ class ServiceOutputTests(unittest.TestCase):
         )
         self.assertEqual(summarize_service(service, (login, failure))[0], "error")
 
+    def test_ftp_includes_listing_without_losing_accepted_login_on_failure(self) -> None:
+        service = DetectedService(21, "tcp", "ftp")
+        login = ServiceCheck("FTP 21/tcp", "Login", "success", "Login accepted for ftp.")
+        for status, summary in (
+            ("success", "Top-level listing: pub; notes.txt"),
+            ("error", "FTP listing failed: 550 denied"),
+        ):
+            listing = ServiceCheck("FTP listing 21/tcp", "Listing", status, "raw", summary)
+            self.assertEqual(
+                summarize_service(service, (login, listing)),
+                (status, f"Login accepted for ftp. {summary}"),
+            )
+
     def test_ftps_skip_and_empty_smb_share_list_are_not_misreported(self) -> None:
         ftps = ServiceCheck("FTP 990/tcp", "Checking anonymous login", "skipped",
                             "FTPS requires a TLS-capable client.")

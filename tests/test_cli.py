@@ -35,6 +35,16 @@ class ConsoleOutputTests(unittest.TestCase):
             parser.parse_args(["192.0.2.10", "-iL", "targets.txt"])
         self.assertEqual(exc.exception.code, 2)
 
+    def test_help_explains_scan_controls(self) -> None:
+        help_text = " ".join(_build_parser().format_help().split())
+        for expected in (
+            "targets to scan concurrently", "higher values increase load",
+            "per Nmap command, not per target", "host discovery is capped at 30 seconds",
+            "service checks at 15", "2 is slower, 3 is normal",
+            "4 is faster and more aggressive", "timestamped run folder containing scan evidence",
+        ):
+            self.assertIn(expected, help_text)
+
     def test_discovery_results_are_shown_before_port_scan(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
 

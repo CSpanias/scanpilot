@@ -86,20 +86,23 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     scan.add_argument(
         "--jobs", type=_positive_int, choices=range(1, 5), default=1,
-        help="Maximum simultaneous targets (default: 1)",
+        help="Number of targets to scan concurrently; higher values increase load (default: 1)",
     )
     scan.add_argument(
         "--timeout", type=_positive_int, default=1200, metavar="SECONDS",
-        help="Per-Nmap-command timeout in seconds (default: 1200)",
+        help=(
+            "Maximum seconds per Nmap command, not per target; host discovery is capped at "
+            "30 seconds and service checks at 15 (default: 1200)"
+        ),
     )
     scan.add_argument(
         "--timing", type=int, choices=(2, 3, 4), default=3,
-        help="Nmap timing template (default: 3)",
+        help="Nmap timing template: 2 is slower, 3 is normal, 4 is faster and more aggressive (default: 3)",
     )
     output = parser.add_argument_group("output and tools")
     output.add_argument(
         "--output-dir", type=Path, default=Path("scans"), metavar="DIR",
-        help="Parent directory for evidence (default: scans)",
+        help="Parent directory for a timestamped run folder containing scan evidence (default: scans)",
     )
     output.add_argument("--nmap", default="nmap", help="Nmap executable or path (default: nmap)")
     output.add_argument(

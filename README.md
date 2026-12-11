@@ -43,10 +43,10 @@ Run `scanpilot --help` for grouped options, defaults and examples. Terminal outp
 | `-iL`, `--targets-file` | — | Read targets from a file instead of one positional target. |
 | `--udp` | Off | Scan the top 100 UDP ports by default, not all ports. |
 | `--udp-top-ports` | `100` | UDP port count when enabled: `20`, `100` or `1000`. |
-| `--jobs` | `1` | Maximum simultaneous targets, from `1` to `4`. |
-| `--timeout` | `1200` seconds | Per-Nmap-command timeout. |
-| `--timing` | `3` | Nmap timing template: `2`, `3` or `4`. |
-| `--output-dir` | `scans` | Parent directory for timestamped evidence. |
+| `--jobs` | `1` | Number of targets scanned concurrently, from `1` to `4`; higher values increase load. |
+| `--timeout` | `1200` seconds | Maximum time per Nmap command, not per target. Host discovery is capped at 30 seconds and service checks at 15 seconds. |
+| `--timing` | `3` | Nmap timing template: `2` is slower, `3` is normal and `4` is faster and more aggressive. |
+| `--output-dir` | `scans` | Parent directory for the timestamped run folder containing scan evidence. |
 | `--nmap` | `nmap` | Nmap executable name or path. |
 | `--wordlist` | SecLists `DirBuster-2007_directory-list-2.3-medium.txt` | Default wordlist offered for optional ffuf scans. |
 | `--version` | — | Show ScanPilot version. |

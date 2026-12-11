@@ -9,12 +9,73 @@ from unittest.mock import patch
 from rich.console import Console
 
 from scanpilot import __version__
-from scanpilot.cli import _build_parser, _new_run_directory, main
-from scanpilot.scanner import DetectedService, HostDiscovery, ScanError, ScanResult
+from scanpilot.cli import _build_parser, _new_run_directory, _print_ports, _print_services, main
+from scanpilot.scanner import (
+    DetectedService, HostDiscovery, NmapScript, PortDiscovery, ScanError, ScanResult,
+    ServiceDetection, ServiceObservation,
+)
 from scanpilot.service_checks import ServiceCheck
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_discovery_and_nmap_results_are_visible_before_service_checks(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        service = DetectedService(21, "tcp", "ftp")
+
+        def fake_scan(*, target, directory, on_phase, on_ports, on_services, **kwargs):
+            on_phase("full TCP port scan")
+            on_ports(PortDiscovery("tcp", (ServiceObservation(service, guessed=True),)))
+            on_phase("TCP service detection")
+            on_services(ServiceDetection(
+                "tcp",
+                (ServiceObservation(service, "vsftpd 3.0", (NmapScript("ftp-anon", "login allowed\npub"),)),),
+                (NmapScript("host-info", "Linux"),),
+            ))
+            directory.mkdir(parents=True)
+            return ScanResult(target, directory, (21,), (), (), (), (service,))
+
+        def fake_checks(*_args):
+            current = stdout.getvalue()
+            self.assertLess(current.index("[192.0.2.10 | TCP Open Ports]"), current.index("TCP service detection"))
+            self.assertLess(current.index("TCP service detection"), current.index("vsftpd 3.0"))
+            self.assertIn("ftp-anon: login allowed pub", current)
+            self.assertIn("Host host-info: Linux", current)
+            self.assertIn("unverified Nmap port-based hints", current)
+            return ()
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                patch("scanpilot.cli.run_service_checks", side_effect=fake_checks),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = main(["192.0.2.10", "--output-dir", temp_dir])
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_discovery_reports_ambiguous_ports_and_abbreviates_unsafe_script_output(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, width=500)
+        _print_ports("host", PortDiscovery("udp", (), (161,)), console)
+        _print_services("host", ServiceDetection(
+            "tcp",
+            (ServiceObservation(
+                DetectedService(80, "tcp", "http"), "",
+                (NmapScript("example", "A" * 250 + "\x1b[31m"),), guessed=True,
+            ),),
+            missing_ports=(443,),
+        ), console)
+        text = output.getvalue()
+        self.assertIn("No confirmed open UDP ports", text)
+        self.assertIn("161/udp  open|filtered (ambiguous)", text)
+        self.assertIn("http (port-based guess)", text)
+        self.assertIn("A" * 237 + "...", text)
+        self.assertNotIn("\x1b", text)
+        self.assertIn("443/tcp: not reported open in service scan", text)
+        self.assertIn("Script output may be abbreviated", text)
+
     def test_help_shows_grouped_options_defaults_and_examples(self) -> None:
         help_text = _build_parser().format_help()
         for expected in (

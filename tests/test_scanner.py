@@ -12,6 +12,7 @@ from scanpilot.scanner import (
     _no_dns_args,
     _read_host_discovery,
     _read_ports,
+    _read_observations,
     _read_services,
     _tcp_response_reason,
     _web_services,
@@ -116,6 +117,28 @@ class NmapXmlTests(unittest.TestCase):
                 (DetectedService(8081, "udp", "http"),),
             )
 
+    def test_reads_version_and_script_output_without_treating_closed_ports_as_open(self) -> None:
+        xml = """<nmaprun><host><ports>
+          <port protocol="tcp" portid="21"><state state="open"/>
+            <service name="ftp" product="vsftpd" version="3.0" extrainfo="Unix"/>
+            <script id="ftp-anon" output="Anonymous FTP login allowed&#10;Files: pub"/>
+          </port>
+          <port protocol="tcp" portid="22"><state state="open"/>
+            <service name="ssh" method="table"/></port>
+          <port protocol="tcp" portid="23"><state state="closed"/><service name="telnet"/></port>
+          </ports><hostscript><script id="smb-os-discovery" output="OS: Linux"/></hostscript>
+        </host></nmaprun>"""
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            path = Path(temp_dir) / "services.xml"
+            path.write_text(xml, encoding="utf-8")
+            observations, host_scripts = _read_observations(path, "tcp")
+        self.assertEqual([item.service.port for item in observations], [21, 22])
+        self.assertEqual(observations[0].version, "vsftpd 3.0 Unix")
+        self.assertEqual(observations[0].scripts[0].name, "ftp-anon")
+        self.assertIn("Files: pub", observations[0].scripts[0].output)
+        self.assertTrue(observations[1].guessed)
+        self.assertEqual(host_scripts[0].name, "smb-os-discovery")
+
     def test_target_folder_name_is_safe(self) -> None:
         self.assertEqual(target_directory_name("2001:db8::1"), "2001_db8__1")
 
@@ -125,10 +148,43 @@ class NmapXmlTests(unittest.TestCase):
 
 
 class ScanWorkflowTests(unittest.TestCase):
+    def test_ports_are_reported_even_if_service_detection_fails(self) -> None:
+        reports = []
+
+        def fake_nmap(command, **_kwargs):
+            output = Path(command[command.index("-oA") + 1])
+            if "-sn" in command:
+                xml = '<nmaprun><runstats><hosts up="0" down="1" total="1"/></runstats></nmaprun>'
+            elif "-p-" in command:
+                xml = (
+                    '<nmaprun><host><ports><port protocol="tcp" portid="21">'
+                    '<state state="open"/><service name="ftp" method="table"/>'
+                    '</port></ports></host></nmaprun>'
+                )
+            else:
+                return type("Completed", (), {"returncode": 1})()
+            output.with_suffix(".xml").write_text(xml, encoding="utf-8")
+            return type("Completed", (), {"returncode": 0})()
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.scanner.shutil.which", return_value="nmap"),
+                patch("scanpilot.scanner.subprocess.run", side_effect=fake_nmap),
+                self.assertRaises(ScanError),
+            ):
+                scan_target(
+                    target="192.0.2.10", directory=Path(temp_dir) / "target",
+                    timing=3, timeout=60, udp=False, udp_top_ports=100,
+                    on_ports=reports.append,
+                )
+        self.assertEqual(reports[0].services[0].service.port, 21)
+        self.assertEqual(reports[0].services[0].service.name, "ftp")
+
     def test_scans_only_confirmed_open_ports_in_followups(self) -> None:
         commands: list[list[str]] = []
         phases: list[str] = []
         discoveries: list[HostDiscovery] = []
+        events = []
 
         def fake_nmap(command: list[str], **_kwargs: object):
             commands.append(command)
@@ -141,7 +197,8 @@ class ScanWorkflowTests(unittest.TestCase):
             elif "-p-" in command:
                 xml = (
                     '<nmaprun><host><ports>'
-                    '<port protocol="tcp" portid="22"><state state="open"/></port>'
+                    '<port protocol="tcp" portid="22"><state state="open"/>'
+                    '<service name="ssh" method="table"/></port>'
                     '<port protocol="tcp" portid="80"><state state="open"/></port>'
                     '</ports></host></nmaprun>'
                 )
@@ -189,8 +246,10 @@ class ScanWorkflowTests(unittest.TestCase):
                     timeout=60,
                     udp=True,
                     udp_top_ports=100,
-                    on_phase=phases.append,
+                    on_phase=lambda phase: (phases.append(phase), events.append(phase)),
                     on_discovery=discoveries.append,
+                    on_ports=lambda result: events.append(result),
+                    on_services=lambda result: events.append(result),
                 )
 
         self.assertEqual(result.tcp_open, (22, 80))
@@ -231,6 +290,16 @@ class ScanWorkflowTests(unittest.TestCase):
         self.assertIn("-sV", udp_followup)
         self.assertIn("-sC", udp_followup)
         self.assertNotIn("--version-light", udp_followup)
+        tcp_ports = events[events.index("full TCP port scan") + 1]
+        self.assertEqual(tcp_ports.services[0].service.name, "ssh")
+        self.assertTrue(tcp_ports.services[0].guessed)
+        self.assertLess(events.index(tcp_ports), events.index("TCP service detection"))
+        tcp_details = events[events.index("TCP service detection") + 1]
+        self.assertEqual(tcp_details.services[0].service.name, "ssh")
+        self.assertLess(events.index(tcp_details), events.index("top 100 UDP port scan"))
+        udp_ports = events[events.index("top 100 UDP port scan") + 1]
+        self.assertEqual(udp_ports.ambiguous, (161,))
+        self.assertLess(events.index(udp_ports), events.index("UDP service detection"))
 
     def test_unresponsive_host_still_gets_full_scan_with_pn(self) -> None:
         commands, discoveries = [], []

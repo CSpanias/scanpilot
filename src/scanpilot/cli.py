@@ -28,8 +28,10 @@ from . import __version__
 from .scanner import (
     DetectedService,
     HostDiscovery,
+    PortDiscovery,
     ScanError,
     ScanResult,
+    ServiceDetection,
     WebService,
     _web_url,
     scan_target,
@@ -142,6 +144,8 @@ def _scan_one(
     run_directory: Path,
     on_phase: Callable[[str], None],
     on_discovery: Callable[[HostDiscovery], None],
+    on_ports: Callable[[PortDiscovery], None],
+    on_services: Callable[[ServiceDetection], None],
 ) -> ScanResult:
     return scan_target(
         target=target,
@@ -153,7 +157,60 @@ def _scan_one(
         nmap=args.nmap,
         on_phase=on_phase,
         on_discovery=on_discovery,
+        on_ports=on_ports,
+        on_services=on_services,
     )
+
+
+def _compact_output(value: str, limit: int = 240) -> str:
+    safe = "".join(
+        char if char.isprintable() or char.isspace() else f"\\x{ord(char):02x}"
+        for char in value
+    )
+    text = " ".join(safe.split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _print_ports(target: str, discovery: PortDiscovery, console: Console) -> None:
+    protocol = discovery.protocol.upper()
+    text = Text()
+    text.append(f"\n[{target} | {protocol} Open Ports]\n\n", style="bold cyan")
+    if discovery.services:
+        text.append("Service names are unverified Nmap port-based hints.\n", style="dim")
+        for item in discovery.services:
+            service = item.service
+            text.append(f"  {service.port}/{service.protocol:<3}  {_compact_output(service.name)}\n")
+    else:
+        text.append(f"  No confirmed open {protocol} ports.\n")
+    for port in discovery.ambiguous:
+        text.append(f"  {port}/udp  open|filtered (ambiguous)\n", style="yellow")
+    console.print(text, end="")
+
+
+def _print_services(target: str, detection: ServiceDetection, console: Console) -> None:
+    protocol = detection.protocol.upper()
+    text = Text()
+    text.append(f"\n[{target} | {protocol} Version and Default Scripts]\n\n", style="bold cyan")
+    for item in detection.services:
+        service = item.service
+        name = _compact_output(service.name)
+        if service.tls:
+            name += " (TLS)"
+        if item.guessed:
+            name += " (port-based guess)"
+        version = f"  {_compact_output(item.version)}" if item.version else ""
+        text.append(f"  {service.port}/{service.protocol:<3}  {name}{version}\n")
+        for script in item.scripts:
+            text.append(f"    {_compact_output(script.name)}: {_compact_output(script.output) or '(no output)'}\n")
+    for port in detection.missing_ports:
+        text.append(f"  {port}/{detection.protocol}: not reported open in service scan\n", style="yellow")
+    for script in detection.host_scripts:
+        text.append(f"  Host {_compact_output(script.name)}: {_compact_output(script.output) or '(no output)'}\n")
+    text.append(
+        f"  Script output may be abbreviated; full output: {detection.protocol}-services.nmap / .xml\n",
+        style="dim",
+    )
+    console.print(text, end="")
 
 
 def _print_result(result: ScanResult, console: Console) -> None:
@@ -574,6 +631,8 @@ def main(argv: list[str] | None = None) -> int:
                 run_directory,
                 lambda phase, target=target: announce(target, phase),
                 lambda result, target=target: discovery_result(target, result),
+                lambda result, target=target: _print_ports(target, result, console),
+                lambda result, target=target: _print_services(target, result, console),
             ): target
             for target in targets
         }
@@ -583,6 +642,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = future.result()
                 completed_results.append(result)
                 _print_result(result, console)
+                _print_section(console, f"{target} | Additional Service Checks")
                 check_failures += _print_checks(
                     result, args.timeout, console, errors,
                     lambda service, action: progress.update(task, description=f"{target}: {action}"),

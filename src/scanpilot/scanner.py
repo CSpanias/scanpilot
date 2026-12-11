@@ -36,6 +36,35 @@ class DetectedService:
 
 
 @dataclass(frozen=True)
+class NmapScript:
+    name: str
+    output: str
+
+
+@dataclass(frozen=True)
+class ServiceObservation:
+    service: DetectedService
+    version: str = ""
+    scripts: tuple[NmapScript, ...] = ()
+    guessed: bool = False
+
+
+@dataclass(frozen=True)
+class PortDiscovery:
+    protocol: Literal["tcp", "udp"]
+    services: tuple[ServiceObservation, ...]
+    ambiguous: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class ServiceDetection:
+    protocol: Literal["tcp", "udp"]
+    services: tuple[ServiceObservation, ...]
+    host_scripts: tuple[NmapScript, ...] = ()
+    missing_ports: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
 class ScanResult:
     target: str
     directory: Path
@@ -179,6 +208,49 @@ def _read_services(
     return tuple(sorted(services, key=lambda service: (service.port, service.name, service.tls)))
 
 
+def _read_observations(
+    xml_path: Path, protocol: Literal["tcp", "udp"]
+) -> tuple[tuple[ServiceObservation, ...], tuple[NmapScript, ...]]:
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise ScanError(f"Cannot read Nmap XML output {xml_path}: {exc}") from exc
+
+    def scripts(element: ET.Element, path: str) -> tuple[NmapScript, ...]:
+        return tuple(
+            NmapScript(script.get("id", "unknown"), script.get("output", ""))
+            for script in element.findall(path)
+        )
+
+    observations: list[ServiceObservation] = []
+    for port in root.findall(f".//port[@protocol='{protocol}']"):
+        state = port.find("state")
+        if state is None or state.get("state") != "open":
+            continue
+        try:
+            port_number = int(port.attrib["portid"])
+        except (KeyError, ValueError) as exc:
+            raise ScanError(f"Invalid port entry in Nmap XML output {xml_path}") from exc
+        service = port.find("service")
+        name = (service.get("name", "").lower() or "unknown") if service is not None else "unknown"
+        tls = service is not None and service.get("tunnel") == "ssl"
+        guessed = service is not None and service.get("method") == "table"
+        version = ""
+        if service is not None:
+            version = " ".join(
+                value for key in ("product", "version", "extrainfo")
+                if (value := service.get(key))
+            )
+        observations.append(ServiceObservation(
+            DetectedService(port_number, protocol, name, tls),
+            version, scripts(port, "./script"), guessed,
+        ))
+    return (
+        tuple(sorted(observations, key=lambda observation: observation.service.port)),
+        scripts(root, "./host/hostscript/script"),
+    )
+
+
 def _web_services(services: tuple[DetectedService, ...]) -> tuple[WebService, ...]:
     web: set[WebService] = set()
     for service in services:
@@ -280,6 +352,8 @@ def scan_target(
     nmap: str = "nmap",
     on_phase: Callable[[str], None] | None = None,
     on_discovery: Callable[[HostDiscovery], None] | None = None,
+    on_ports: Callable[[PortDiscovery], None] | None = None,
+    on_services: Callable[[ServiceDetection], None] | None = None,
 ) -> ScanResult:
     nmap_path = shutil.which(nmap)
     if nmap_path is None:
@@ -327,6 +401,9 @@ def scan_target(
         on_phase=on_phase,
     )
     tcp_open, _ = _read_ports(directory / "tcp-ports.xml", "tcp")
+    if on_ports is not None:
+        observations, _ = _read_observations(directory / "tcp-ports.xml", "tcp")
+        on_ports(PortDiscovery("tcp", observations))
     if not discovery.responsive:
         reason = _tcp_response_reason(directory / "tcp-ports.xml", tcp_open)
         if reason and on_discovery is not None:
@@ -343,6 +420,11 @@ def scan_target(
         on_phase=on_phase,
     )
     tcp_services = _read_services(directory / "tcp-services.xml", "tcp") if tcp_open else ()
+    if tcp_open and on_services is not None:
+        observations, scripts = _read_observations(directory / "tcp-services.xml", "tcp")
+        observed_ports = {item.service.port for item in observations}
+        missing = tuple(port for port in tcp_open if port not in observed_ports)
+        on_services(ServiceDetection("tcp", observations, scripts, missing))
     web_services = _web_services(tcp_services)
 
     udp_open: tuple[int, ...] = ()
@@ -371,6 +453,9 @@ def scan_target(
             on_phase=on_phase,
         )
         udp_open, udp_ambiguous = _read_ports(directory / "udp-ports.xml", "udp")
+        if on_ports is not None:
+            observations, _ = _read_observations(directory / "udp-ports.xml", "udp")
+            on_ports(PortDiscovery("udp", observations, udp_ambiguous))
         _service_scan(
             nmap=nmap_path,
             target=target,
@@ -384,6 +469,11 @@ def scan_target(
         )
         if udp_open:
             udp_services = _read_services(directory / "udp-services.xml", "udp")
+            if on_services is not None:
+                observations, scripts = _read_observations(directory / "udp-services.xml", "udp")
+                observed_ports = {item.service.port for item in observations}
+                missing = tuple(port for port in udp_open if port not in observed_ports)
+                on_services(ServiceDetection("udp", observations, scripts, missing))
 
     return ScanResult(
         target=target,

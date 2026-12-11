@@ -24,6 +24,22 @@ from scanpilot.service_checks import (
 
 
 class ServiceCheckTests(unittest.TestCase):
+    def test_smb_checks_each_port_with_empty_credentials(self) -> None:
+        services = (
+            DetectedService(139, "tcp", "netbios-ssn"),
+            DetectedService(445, "tcp", "netbios-ssn"),
+        )
+        result = ScanResult("192.0.2.10", Path("test"), (139, 445), (), (), (), services)
+        with patch("scanpilot.service_checks._command_check") as run:
+            run.side_effect = lambda label, action, program, args, timeout: ServiceCheck(
+                label, action, "success", "output"
+            )
+            checks = run_service_checks(result, 10, lambda *_: None, lambda _: None)
+        self.assertEqual([check.service for check in checks], ["NETBIOS-SSN 139/tcp", "NETBIOS-SSN 445/tcp"])
+        for port, call in zip((139, 445), run.call_args_list):
+            self.assertEqual(call.args[2], "smbclient")
+            self.assertEqual(call.args[3], ["-L", "192.0.2.10", "-U", "%", "-N", "-p", str(port)])
+
     def test_ftp_tries_alternate_anonymous_username_after_rejection(self) -> None:
         first, second = MagicMock(), MagicMock()
         first.login.side_effect = ftplib.error_perm("530 Login incorrect")

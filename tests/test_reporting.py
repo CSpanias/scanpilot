@@ -194,7 +194,7 @@ class ServiceOutputTests(unittest.TestCase):
         )
         self.assertEqual(
             summarize_service(DetectedService(445, "tcp", "microsoft-ds"), (smb,)),
-            ("negative", "No shares listed"),
+            ("negative", "SMB share listing with empty username and password: No shares listed"),
         )
 
     def test_whatweb_values_with_commas_and_dns_and_smb_results(self) -> None:
@@ -220,8 +220,41 @@ class ServiceOutputTests(unittest.TestCase):
         )
         self.assertEqual(
             summarize_service(DetectedService(445, "tcp", "microsoft-ds"), (smb,)),
-            ("success", "Shares: public (Disk), IPC$ (IPC)"),
+            ("success", "SMB share listing with empty username and password: Shares: public (Disk), IPC$ (IPC)"),
         )
+
+    def test_smb_port_results_remain_independent_and_report_attempt_method(self) -> None:
+        services = (
+            DetectedService(139, "tcp", "netbios-ssn"),
+            DetectedService(445, "tcp", "netbios-ssn"),
+        )
+        checks = (
+            ServiceCheck(
+                "NETBIOS-SSN 139/tcp", "Listing shares", "success",
+                "Sharename Type Comment\n--------- ---- -------\npublic Disk Files\n",
+            ),
+            ServiceCheck("NETBIOS-SSN 445/tcp", "Listing shares", "success", "unexpected output"),
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("192.0.2.10", Path(temp_dir), (139, 445), (), (), (), services)
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                failures = _print_checks(
+                    result, 15, Console(file=stdout, width=200),
+                    Console(file=stderr, width=200), lambda *_: None,
+                )
+            evidence = (Path(temp_dir) / "service-checks.txt").read_text(encoding="utf-8")
+        self.assertEqual(failures, 1)
+        self.assertIn("139/tcp", stdout.getvalue())
+        self.assertIn("empty username and password: Shares: public (Disk)", stdout.getvalue())
+        self.assertIn("445/tcp", stderr.getvalue())
+        self.assertIn("Could not interpret tool output", stderr.getvalue())
+        self.assertIn("empty username and password", stderr.getvalue())
+        self.assertIn("unexpected output", evidence)
+        failure = ServiceCheck("NETBIOS-SSN 445/tcp", "Listing shares", "error", "access denied")
+        status, message = summarize_service(services[1], (failure,))
+        self.assertEqual(status, "error")
+        self.assertIn("empty username and password: access denied", message)
 
 
 if __name__ == "__main__":

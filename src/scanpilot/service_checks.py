@@ -332,11 +332,11 @@ def run_service_checks(
                 args.append("+tcp")
             record(_command_check(label, action, "dig", args, timeout))
         elif protocol == "tcp" and name in {"microsoft-ds", "netbios-ssn"}:
-            action = "Listing anonymous SMB shares"
+            action = "Listing SMB shares with an empty username and password"
             on_start(label, action)
             record(_command_check(
                 label, action, "smbclient",
-                ["-L", result.target, "-N", "-p", str(port)], timeout,
+                ["-L", result.target, "-U", "%", "-N", "-p", str(port)], timeout,
             ))
         elif protocol == "tcp" and name == "redis":
             action = "Checking Redis PING without authentication"

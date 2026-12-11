@@ -133,7 +133,10 @@ def summarize_service(
         return "negative", "Anonymous login rejected (anonymous, ftp)"
     if check.status != "success":
         lines = [line.strip() for line in check.details.splitlines() if line.strip()]
-        return check.status, "; ".join(lines[:2]) or "No details; see evidence"
+        details = "; ".join(lines[:2]) or "No details; see evidence"
+        if name in {"microsoft-ds", "netbios-ssn"}:
+            details = f"SMB share listing with empty username and password: {details}"
+        return check.status, details
     if name == "ftp":
         download = next(
             (item for item in checks if item.service == f"FTP download {service.port}/tcp"), None
@@ -153,7 +156,15 @@ def summarize_service(
     else:
         return check.status, check.details
     if summary is None:
+        if name in {"microsoft-ds", "netbios-ssn"}:
+            return "error", (
+                "Could not interpret tool output for SMB share listing with empty username "
+                "and password; see service-checks.txt"
+            )
         return "error", "Could not interpret tool output; see service-checks.txt"
+    if name in {"microsoft-ds", "netbios-ssn"}:
+        status = "negative" if summary == "No shares listed" else "success"
+        return status, f"SMB share listing with empty username and password: {summary}"
     if name == "nfs" or host_exports:
         mount_checks = [item for item in checks if item.service == "NFS mount"]
         if mount_checks:

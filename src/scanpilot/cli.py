@@ -61,8 +61,6 @@ def _build_parser() -> argparse.ArgumentParser:
               scanpilot app.example.test --udp
               scanpilot -iL targets.txt --jobs 2
               scanpilot -iL targets.txt --udp --udp-top-ports 100
-
-            Only scan systems you are authorised to assess.
         """),
     )
     parser.add_argument(

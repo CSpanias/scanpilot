@@ -219,6 +219,8 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
             Text(_compact_output(item.version) or "-"),
         )
         for script in item.scripts:
+            if script.name == "ssh-hostkey":
+                continue
             table.add_row(
                 "", Text(f"Script: {_compact_output(script.name)}"),
                 Text(_compact_output(script.output) or "(no output)"),

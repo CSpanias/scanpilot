@@ -20,6 +20,21 @@ from scanpilot.service_checks import ServiceCheck
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_version_table_hides_ssh_host_keys_but_keeps_other_script_results(self) -> None:
+        output = io.StringIO()
+        detection = ServiceDetection("tcp", (ServiceObservation(
+            DetectedService(22, "tcp", "ssh"), "OpenSSH 8.2p1 Ubuntu",
+            (NmapScript("ssh-hostkey", "3072 fa:80:a9:b2 (RSA)"),
+             NmapScript("ssh-auth-methods", "Supported authentication: publickey,password")),
+        ),))
+        _print_services("cap", detection, Console(file=output, width=150))
+        text = output.getvalue()
+        self.assertIn("OpenSSH 8.2p1 Ubuntu", text)
+        self.assertIn("ssh-auth-methods", text)
+        self.assertNotIn("ssh-hostkey", text)
+        self.assertNotIn("fa:80:a9:b2", text)
+        self.assertEqual(detection.services[0].scripts[0].output, "3072 fa:80:a9:b2 (RSA)")
+
     def test_complete_output_has_no_duplicate_blank_lines(self) -> None:
         output = io.StringIO()
         console = Console(file=output, force_terminal=False, width=120)

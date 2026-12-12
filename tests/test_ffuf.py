@@ -16,6 +16,26 @@ from scanpilot.scanner import ScanError, ScanResult, WebService
 
 
 class FfufTests(unittest.TestCase):
+    def test_web_heading_has_one_blank_line_before_first_prompt(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=True, no_color=True)
+        result = ScanResult("cap", Path("test"), (80,), (), (), (WebService(80, "http"),))
+
+        def answer(prompt):
+            console.print(prompt, end="")
+            console.print("n")
+            return "n"
+
+        with (
+            patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+            patch.object(console, "input", side_effect=answer),
+        ):
+            failures = _prompt_ffuf([result], Path("words"), console, Console(file=io.StringIO()))
+        text = output.getvalue()
+        self.assertEqual(failures, 0)
+        self.assertIn("\n\nRun ffuf against http://cap:80?", text)
+        self.assertNotIn("\n\n\n", text)
+
     def test_ffuf_skips_winrm_port_but_prompts_for_other_http_services(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
         console = Console(file=stdout, force_terminal=True, no_color=True)

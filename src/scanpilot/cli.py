@@ -182,7 +182,7 @@ def _print_ports(target: str, discovery: PortDiscovery, console: Console) -> Non
         description = Text(f"No confirmed open {protocol} ports.")
 
     if not discovery.services and not discovery.ambiguous:
-        console.print(Group(heading, description, Text("")))
+        console.print(Group(heading, description))
         return
 
     table = Table()
@@ -197,7 +197,7 @@ def _print_ports(target: str, discovery: PortDiscovery, console: Console) -> Non
         )
     for port in discovery.ambiguous:
         table.add_row(f"{port}/udp", Text("open|filtered (ambiguous)", style="yellow"), "-")
-    console.print(Group(heading, description, table, Text("")))
+    console.print(Group(heading, description, table))
 
 
 def _print_services(target: str, detection: ServiceDetection, console: Console) -> None:
@@ -237,7 +237,7 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
         f"Script output may be abbreviated; full output: {detection.protocol}-services.nmap / .xml",
         style="dim",
     )
-    console.print(Group(heading, table, note, Text("")))
+    console.print(Group(heading, table, note))
 
 
 def _print_result(result: ScanResult, console: Console) -> None:
@@ -255,7 +255,6 @@ def _print_checks(
     before_output: Callable[[], None] = lambda: None,
     pending_ftp: list[tuple[ScanResult, ServiceCheck]] | None = None,
 ) -> int:
-    console.print()
     checks = run_service_checks(result, min(timeout, 15), on_start, lambda _: None, mount_check)
     if pending_ftp is not None:
         pending_ftp.extend(
@@ -420,7 +419,7 @@ def _nfs_inspector(
                 while True:
                     try:
                         answer = console.input(Text(
-                            f"\nUse sudo to inspect NFS exports read-only on {target}? [y/N]: "
+                            f"Use sudo to inspect NFS exports read-only on {target}? [y/N]: "
                         )).strip().lower()
                     except EOFError:
                         message = f"{export}: input ended; sudo inspection skipped"
@@ -565,7 +564,7 @@ def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, er
             url = _web_url(result.target, service)
             while True:
                 try:
-                    answer = console.input(Text(f"\nRun ffuf against {url}? [y/N]: ")).strip().lower()
+                    answer = console.input(Text(f"Run ffuf against {url}? [y/N]: ")).strip().lower()
                 except EOFError:
                     errors.print(Text.assemble(("[-]", "red"), " Input ended; remaining ffuf prompts skipped."))
                     failures += 1
@@ -684,6 +683,8 @@ def main(argv: list[str] | None = None) -> int:
 
         def announce(target: str, phase: str) -> None:
             label = phase[:1].upper() + phase[1:]
+            if phase in {"TCP service detection", "UDP service detection"}:
+                console.print()
             console.print(Text.assemble(("[*]", "cyan"), f" {target}: {label}"))
 
         def discovery_result(target: str, result: HostDiscovery) -> None:

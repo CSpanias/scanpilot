@@ -20,6 +20,35 @@ from scanpilot.service_checks import ServiceCheck
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_complete_output_has_no_duplicate_blank_lines(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=False, width=120)
+        service = DetectedService(21, "tcp", "ftp")
+
+        def fake_scan(*, target, directory, on_phase, on_ports, on_services, **kwargs):
+            directory.mkdir(parents=True)
+            on_phase("full TCP port scan")
+            on_ports(PortDiscovery("tcp", (ServiceObservation(service, guessed=True),)))
+            on_phase("TCP service detection")
+            on_services(ServiceDetection("tcp", (ServiceObservation(service, "FTP server"),)))
+            return ScanResult(target, directory, (21,), (), (), (), (service,))
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                patch("scanpilot.cli.run_service_checks", return_value=(
+                    ServiceCheck("FTP 21/tcp", "Login", "negative", "Rejected"),
+                )),
+            ):
+                code = main(["192.0.2.10", "--output-dir", temp_dir])
+        text = output.getvalue()
+        self.assertEqual(code, 0)
+        self.assertNotIn("\n\n\n", text)
+        self.assertIn("[192.0.2.10 | Additional Service Checks]\n\n", text)
+        self.assertIn("\n\n[*] 192.0.2.10: TCP service detection", text)
+
     def test_ftp_downloads_require_interactive_confirmation_and_save_result(self) -> None:
         login = ServiceCheck("FTP 21/tcp", "Login", "success", "accepted", username="ftp")
         for interactive, answer, expected in ((False, "y", 0), (True, "n", 0), (True, "y", 1)):

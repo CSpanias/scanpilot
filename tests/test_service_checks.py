@@ -18,7 +18,8 @@ from rich.console import Console
 from scanpilot.scanner import DetectedService, ScanResult
 from scanpilot.cli import _nfs_inspector
 from scanpilot.service_checks import (
-    ServiceCheck, _command_check, _ftp_check, _ftp_download, _ftp_listing, _nfs_command, _nfs_mount_check,
+    ServiceCheck, _command_check, _ftp_check, _ftp_download, _ftp_listing, _nfs_command,
+    _nfs_copy_if_restricted, _nfs_mount_check,
     run_service_checks,
 )
 
@@ -492,6 +493,175 @@ class ServiceCheckTests(unittest.TestCase):
         self.assertIn("rw,nosuid,nodev,noexec,hard", run.call_args_list[0].args[0][4])
         self.assertEqual(run.call_count, 2)
 
+    def test_nfs_successful_copy_unmounts_only_the_local_mount(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            directory = Path(temp) / "nfs-share"
+            mountpoint = directory / "mount"
+            mountpoint.mkdir(parents=True)
+            copy = Path(temp) / "nfs-share-copy"
+            copy.mkdir()
+            with (
+                patch("scanpilot.service_checks.sys.platform", "linux"),
+                patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+                patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+                patch("scanpilot.service_checks._nfs_command", side_effect=[
+                    subprocess.CompletedProcess([], 0, "", ""),
+                    subprocess.CompletedProcess([], 0, "file.txt\n", ""),
+                    subprocess.CompletedProcess([], 0, "", ""),
+                ]) as run,
+                patch("scanpilot.service_checks._nfs_copy_if_restricted",
+                      return_value=(str(copy), None, "copied")) as copy_check,
+                patch("scanpilot.service_checks._nfs_is_mounted", side_effect=[False, True, False]),
+            ):
+                check = _nfs_mount_check("remote", "/share", 15, mountpoint, (1000, 1000, (1000,)))
+            self.assertFalse(directory.exists())
+            self.assertTrue(copy.exists())
+            copy_check.assert_called_once_with(mountpoint, 1000, 1000, (1000,))
+        self.assertEqual(check.status, "success")
+        self.assertEqual(check.nfs_copy_path, str(copy))
+        self.assertIsNone(check.mountpoint)
+        self.assertEqual(run.call_args_list[-1].args[0], ["umount", "--", str(mountpoint)])
+
+    def test_nfs_failed_copy_keeps_mount_and_reports_partial_copy(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            mountpoint = Path(temp) / "nfs-share" / "mount"
+            mountpoint.mkdir(parents=True)
+            with (
+                patch("scanpilot.service_checks.sys.platform", "linux"),
+                patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+                patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+                patch("scanpilot.service_checks._nfs_command", side_effect=[
+                    subprocess.CompletedProcess([], 0, "", ""),
+                    subprocess.CompletedProcess([], 0, "file.txt\n", ""),
+                ]) as run,
+                patch("scanpilot.service_checks._nfs_copy_if_restricted",
+                      return_value=(None, "Copy incomplete at partial path", "denied")),
+                patch("scanpilot.service_checks._nfs_is_mounted", return_value=False),
+            ):
+                check = _nfs_mount_check("remote", "/share", 15, mountpoint, (1000, 1000, ()))
+            self.assertTrue(mountpoint.exists())
+        self.assertEqual(check.status, "error")
+        self.assertIn("Copy incomplete at partial path", check.summary)
+        self.assertEqual(check.mountpoint, str(mountpoint))
+        self.assertEqual(check.nfs_mount_mode, "rw")
+        self.assertEqual(run.call_count, 2)
+
+    def test_nfs_copy_unmount_failure_preserves_copy_and_mount(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            mountpoint = Path(temp) / "nfs-share" / "mount"
+            mountpoint.mkdir(parents=True)
+            copy = Path(temp) / "nfs-share-copy"
+            copy.mkdir()
+            with (
+                patch("scanpilot.service_checks.sys.platform", "linux"),
+                patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+                patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+                patch("scanpilot.service_checks._nfs_command", side_effect=[
+                    subprocess.CompletedProcess([], 0, "", ""),
+                    subprocess.CompletedProcess([], 0, "file.txt\n", ""),
+                    subprocess.CompletedProcess([], 1, "", "busy"),
+                ]),
+                patch("scanpilot.service_checks._nfs_copy_if_restricted",
+                      return_value=(str(copy), None, "copied")),
+                patch("scanpilot.service_checks._nfs_is_mounted", side_effect=[False, True, True]),
+            ):
+                check = _nfs_mount_check("remote", "/share", 15, mountpoint, (1000, 1000, ()))
+            self.assertTrue(mountpoint.exists())
+            self.assertTrue(copy.exists())
+        self.assertEqual(check.status, "error")
+        self.assertEqual(check.mountpoint, str(mountpoint))
+        self.assertEqual(check.nfs_copy_path, str(copy))
+        self.assertIn("unmount failed", check.summary)
+
+    def test_nfs_access_probe_errors_do_not_report_success(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            mountpoint = Path(temp) / "nfs-share" / "mount"
+            mountpoint.mkdir(parents=True)
+            with (
+                patch("scanpilot.service_checks.sys.platform", "linux"),
+                patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+                patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+                patch("scanpilot.service_checks._nfs_command", side_effect=[
+                    subprocess.CompletedProcess([], 0, "", ""),
+                    subprocess.CompletedProcess([], 0, "file.txt\n", ""),
+                ]),
+                patch("scanpilot.service_checks._nfs_copy_if_restricted",
+                      side_effect=OSError("probe failed")),
+                patch("scanpilot.service_checks._nfs_is_mounted", return_value=False),
+            ):
+                check = _nfs_mount_check("remote", "/share", 15, mountpoint, (1000, 1000, ()))
+        self.assertEqual(check.status, "error")
+        self.assertEqual(check.mountpoint, str(mountpoint))
+        self.assertIn("probe failed", check.summary)
+
+    def test_nfs_accessible_export_is_not_copied(self) -> None:
+        with (
+            patch("scanpilot.service_checks.shutil.which", return_value="python3"),
+            patch("scanpilot.service_checks._nfs_command",
+                  return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
+            patch("scanpilot.service_checks.tempfile.mkdtemp") as mkdir,
+        ):
+            copy, error, _ = _nfs_copy_if_restricted(Path("mount"), 1000, 1000, (1000, 42))
+        self.assertIsNone(copy)
+        self.assertIsNone(error)
+        mkdir.assert_not_called()
+        self.assertEqual(run.call_args.kwargs["groups"], (1000, 42))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux file descriptor operations")
+    def test_nfs_copy_produces_an_accessible_local_tree(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            mountpoint = Path(temp) / "nfs-share" / "mount"
+            nested = mountpoint / "nested"
+            nested.mkdir(parents=True)
+            (mountpoint / ".hidden").write_bytes(b"hidden")
+            (nested / "data.bin").write_bytes(b"content")
+            (mountpoint / "link").symlink_to("nested/data.bin")
+            real_command = _nfs_command
+
+            def restricted_caller(args, timeout, uid=None, gid=None, **kwargs):
+                if uid is not None:
+                    return subprocess.CompletedProcess(args, 13, "", "permission denied")
+                return real_command(args, timeout, **kwargs)
+
+            with patch("scanpilot.service_checks._nfs_command", side_effect=restricted_caller):
+                copy, error, _ = _nfs_copy_if_restricted(
+                    mountpoint, os.getuid(), os.getgid(), tuple(os.getgroups()),
+                )
+            self.assertIsNone(error)
+            self.assertIsNotNone(copy)
+            self.assertEqual((Path(copy) / ".hidden").read_bytes(), b"hidden")
+            self.assertEqual((Path(copy) / "nested" / "data.bin").read_bytes(), b"content")
+            self.assertTrue((Path(copy) / "link").is_symlink())
+            self.assertEqual(os.readlink(Path(copy) / "link"), "nested/data.bin")
+            self.assertTrue((nested / "data.bin").exists())
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "requires Linux root")
+    def test_nfs_copy_owner_fallback_uses_inherited_descriptors(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            mountpoint = Path(temp) / "nfs-share" / "mount"
+            mountpoint.mkdir(parents=True)
+            (mountpoint / "file").write_text("content", encoding="utf-8")
+            owner = mountpoint.stat()
+            if owner.st_uid == 0:
+                self.skipTest("test filesystem needs a non-root owner")
+            real_command = _nfs_command
+            owner_calls = []
+
+            def restricted_root(args, timeout, uid=None, gid=None, **kwargs):
+                if uid == 0 or (uid is None and kwargs.get("pass_fds") and len(args) == 4):
+                    return subprocess.CompletedProcess(args, 13, "", "permission denied")
+                if uid == owner.st_uid:
+                    owner_calls.append(kwargs.get("pass_fds"))
+                return real_command(args, timeout, uid=uid, gid=gid, **kwargs)
+
+            with patch("scanpilot.service_checks._nfs_command", side_effect=restricted_root):
+                copy, error, _ = _nfs_copy_if_restricted(mountpoint, 0, 0, (0,))
+            self.assertIsNone(error)
+            self.assertIsNotNone(copy)
+            self.assertEqual((Path(copy) / "file").read_text(encoding="utf-8"), "content")
+            self.assertEqual(len(owner_calls), 2)
+            self.assertEqual([len(fds) for fds in owner_calls], [1, 2])
+
     def test_nfs_retained_mount_falls_back_to_read_only(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
             mountpoint = Path(temp) / "nfs-share" / "mount"
@@ -656,11 +826,15 @@ class ServiceCheckTests(unittest.TestCase):
         data = {
             "service": "NFS mount", "action": "Inspecting /share",
             "status": "success", "details": "mount evidence", "summary": "/share: empty",
+            "nfs_copy_path": "/evidence/copied",
         }
         with (
             tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
             patch("scanpilot.cli.sys.platform", "linux"),
             patch("scanpilot.cli.os.geteuid", return_value=1000, create=True),
+            patch("scanpilot.cli.os.getuid", return_value=1000, create=True),
+            patch("scanpilot.cli.os.getgid", return_value=1000, create=True),
+            patch("scanpilot.cli.os.getgroups", return_value=[1000], create=True),
             patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
             patch("scanpilot.cli.shutil.which", return_value="/usr/bin/sudo"),
             patch.object(console, "input", return_value="yes"),
@@ -672,17 +846,19 @@ class ServiceCheckTests(unittest.TestCase):
             check = _nfs_inspector(console, pause, resume, Path(temp))("192.0.2.10", "/share", 15)
         self.assertEqual(check.status, "success")
         self.assertEqual(check.details, "mount evidence")
+        self.assertEqual(check.nfs_copy_path, "/evidence/copied")
         self.assertEqual(run.call_args_list[0].args[0], ["/usr/bin/sudo", "-v"])
         self.assertEqual(run.call_args_list[1].args[0][:4], ["/usr/bin/sudo", "-n", "--", sys.executable])
-        self.assertEqual(run.call_args_list[1].args[0][-4:-1], ["192.0.2.10", "/share", "15"])
-        self.assertIn("nfs-share-", run.call_args_list[1].args[0][-1])
+        self.assertEqual(run.call_args_list[1].args[0][-7:-4], ["192.0.2.10", "/share", "15"])
+        self.assertIn("nfs-share-", run.call_args_list[1].args[0][-4])
+        compile(run.call_args_list[1].args[0][5], "<sudo script>", "exec")
         pause.assert_called_once()
         resume.assert_called_once()
 
     def test_root_is_asked_before_retaining_a_mount(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True)
 
-        def fake_mount(target, export, timeout, mountpoint):
+        def fake_mount(target, export, timeout, mountpoint, caller):
             return ServiceCheck(
                 "NFS mount", f"Inspecting {export}", "success", "mounted",
                 f"{export}: mounted at {mountpoint}", mountpoint=str(mountpoint),
@@ -692,6 +868,9 @@ class ServiceCheckTests(unittest.TestCase):
             tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
             patch("scanpilot.cli.sys.platform", "linux"),
             patch("scanpilot.cli.os.geteuid", return_value=0, create=True),
+            patch("scanpilot.cli.os.getuid", return_value=0, create=True),
+            patch("scanpilot.cli.os.getgid", return_value=0, create=True),
+            patch("scanpilot.cli.os.getgroups", return_value=[0], create=True),
             patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
             patch.object(console, "input", return_value="y") as prompt,
             patch("scanpilot.cli._nfs_mount_check", side_effect=fake_mount) as mount,
@@ -712,7 +891,7 @@ class ServiceCheckTests(unittest.TestCase):
         def fake_sudo(command, **kwargs):
             if command[-1] == "-v":
                 return subprocess.CompletedProcess(command, 0)
-            mountpoint = command[-1]
+            mountpoint = command[-4]
             data = {
                 "service": "NFS mount", "action": "Inspecting /share",
                 "status": "success", "details": "mount evidence",
@@ -728,6 +907,9 @@ class ServiceCheckTests(unittest.TestCase):
             tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
             patch("scanpilot.cli.sys.platform", "linux"),
             patch("scanpilot.cli.os.geteuid", return_value=1000, create=True),
+            patch("scanpilot.cli.os.getuid", return_value=1000, create=True),
+            patch("scanpilot.cli.os.getgid", return_value=1000, create=True),
+            patch("scanpilot.cli.os.getgroups", return_value=[1000], create=True),
             patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
             patch("scanpilot.cli.shutil.which", return_value="/usr/bin/sudo"),
             patch.object(console, "input", return_value="yes"),
@@ -736,7 +918,7 @@ class ServiceCheckTests(unittest.TestCase):
             check = _nfs_inspector(console, lambda: None, lambda: None, Path(temp))(
                 "remote", "/share", 15
             )
-            mountpoint = Path(run.call_args.args[0][-1])
+            mountpoint = Path(run.call_args.args[0][-4])
             self.assertEqual(mountpoint.parent.parent, Path(temp).resolve())
             self.assertTrue(mountpoint.is_dir())
             self.assertIn(str(mountpoint), check.summary)

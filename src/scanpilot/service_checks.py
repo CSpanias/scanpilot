@@ -26,6 +26,7 @@ class ServiceCheck:
     nfs_files: tuple[str, ...] | None = None
     nfs_context: str | None = None
     nfs_mount_mode: Literal["rw", "ro"] | None = None
+    nfs_copy_path: str | None = None
 
 
 def _nfs_exports(output: str) -> list[tuple[str, str]] | None:
@@ -61,12 +62,13 @@ def _rpc_rows(output: str) -> list[tuple[str, str, str, int, str]] | None:
 
 
 def _nfs_command(
-    args: list[str], timeout: int, uid: int | None = None, gid: int | None = None
+    args: list[str], timeout: int | None, uid: int | None = None, gid: int | None = None,
+    *, groups: tuple[int, ...] = (), pass_fds: tuple[int, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    identity = {} if uid is None else {"user": uid, "group": gid, "extra_groups": ()}
+    identity = {} if uid is None else {"user": uid, "group": gid, "extra_groups": groups}
     process = subprocess.Popen(
         args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        encoding="utf-8", errors="replace", start_new_session=True, **identity,
+        encoding="utf-8", errors="replace", start_new_session=True, pass_fds=pass_fds, **identity,
     )
     try:
         stdout, stderr = process.communicate(timeout=timeout)
@@ -80,6 +82,141 @@ def _nfs_command(
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
+_NFS_TREE_SCRIPT = """
+import os, shutil, stat, sys
+
+def walk(source, destination):
+    with os.scandir(source) as entries:
+        for entry in entries:
+            name = entry.name
+            mode = entry.stat(follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                if destination is not None:
+                    os.symlink(os.readlink(name, dir_fd=source), name, dir_fd=destination)
+            elif stat.S_ISDIR(mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=source)
+                try:
+                    if destination is None:
+                        walk(child, None)
+                    else:
+                        os.mkdir(name, 0o700, dir_fd=destination)
+                        target = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=destination)
+                        try:
+                            walk(child, target)
+                        finally:
+                            os.close(target)
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(mode):
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source)
+                try:
+                    before = os.fstat(fd)
+                    if not stat.S_ISREG(before.st_mode):
+                        raise OSError("file changed type during copy: " + name)
+                    if destination is not None:
+                        target = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                         0o700 if before.st_mode & 0o111 else 0o600, dir_fd=destination)
+                        with os.fdopen(target, "wb") as output, os.fdopen(os.dup(fd), "rb") as input_file:
+                            shutil.copyfileobj(input_file, output)
+                        after = os.fstat(fd)
+                        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                            raise OSError("file changed during copy: " + name)
+                finally:
+                    os.close(fd)
+            else:
+                raise OSError("unsupported special file: " + name)
+
+try:
+    os.umask(0o077)
+    source = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    destination = int(sys.argv[2]) if len(sys.argv) > 2 else None
+    try:
+        walk(source, destination)
+    finally:
+        os.close(source)
+except PermissionError as exc:
+    print(str(exc), file=sys.stderr)
+    sys.exit(13)
+except OSError as exc:
+    print(str(exc), file=sys.stderr)
+    sys.exit(1)
+"""
+
+
+def _nfs_chown_copy(directory_fd: int, uid: int, gid: int) -> None:
+    with os.scandir(directory_fd) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                child = os.open(
+                    entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd,
+                )
+                try:
+                    _nfs_chown_copy(child, uid, gid)
+                finally:
+                    os.close(child)
+            else:
+                os.chown(entry.name, uid, gid, dir_fd=directory_fd, follow_symlinks=False)
+    os.fchown(directory_fd, uid, gid)
+
+
+def _nfs_copy_if_restricted(
+    mountpoint: Path, uid: int, gid: int, groups: tuple[int, ...],
+) -> tuple[str | None, str | None, str]:
+    python = shutil.which("python3", path="/usr/bin:/bin")
+    if python is None:
+        return None, "System python3 is required to check NFS access.", ""
+    command = [python, "-c", _NFS_TREE_SCRIPT]
+    caller = _nfs_command([*command, str(mountpoint)], None, uid=uid, gid=gid, groups=groups)
+    if caller.returncode == 0:
+        return None, None, "Local user can read the export."
+    if caller.returncode != 13:
+        return None, f"Could not check local access: {caller.stderr.strip()}", caller.stderr
+
+    source_fd = os.open(mountpoint, os.O_PATH | os.O_DIRECTORY)
+    copy_path: Path | None = None
+    target_fd: int | None = None
+    try:
+        source = f"/proc/self/fd/{source_fd}/."
+        root = _nfs_command([*command, source], None, pass_fds=(source_fd,))
+        copy_uid: int | None = None
+        copy_gid: int | None = None
+        if root.returncode:
+            if root.returncode != 13:
+                return None, f"Could not check privileged access: {root.stderr.strip()}", root.stderr
+            owner = _nfs_command(["stat", "-c", "%u %g", "--", str(mountpoint)], 15)
+            match = re.fullmatch(r"\s*(\d+)\s+(\d+)\s*", owner.stdout)
+            if owner.returncode != 0 or not match:
+                return None, "Cannot determine an export owner for copying.", owner.stderr
+            copy_uid, copy_gid = (int(value) for value in match.groups())
+            if copy_uid == 0 or copy_uid >= 2**32 - 1 or copy_gid >= 2**32 - 1:
+                return None, "Export owner is not usable for copying.", owner.stdout
+            owner_check = _nfs_command(
+                [*command, source], None, uid=copy_uid, gid=copy_gid, pass_fds=(source_fd,),
+            )
+            if owner_check.returncode:
+                return None, f"Export owner cannot read the complete export: {owner_check.stderr.strip()}", owner_check.stderr
+        copy_path = Path(tempfile.mkdtemp(prefix=f"{mountpoint.parent.name}-copy-", dir=mountpoint.parent.parent))
+        target_fd = os.open(copy_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        os.fchmod(target_fd, 0o700)
+        if copy_uid is not None and copy_gid is not None:
+            os.fchown(target_fd, copy_uid, copy_gid)
+        copied = _nfs_command(
+            [*command, source, str(target_fd)], None, uid=copy_uid, gid=copy_gid,
+            pass_fds=(source_fd, target_fd),
+        )
+        _nfs_chown_copy(target_fd, uid, gid)
+        if copied.returncode:
+            return None, f"Copy incomplete at {copy_path}: {copied.stderr.strip()}", copied.stderr
+        return str(copy_path), None, f"Local access restricted; copied export to {copy_path}."
+    except OSError as exc:
+        location = f" Partial copy: {copy_path}." if copy_path is not None else ""
+        return None, f"Could not copy NFS export: {exc}.{location}", str(exc)
+    finally:
+        if target_fd is not None:
+            os.close(target_fd)
+        os.close(source_fd)
+
+
 def _nfs_is_mounted(directory: Path) -> bool:
     escaped = str(directory).replace("\\", "\\134").replace(" ", "\\040").replace(
         "\t", "\\011"
@@ -90,6 +227,7 @@ def _nfs_is_mounted(directory: Path) -> bool:
 
 def _nfs_mount_check(
     target: str, export: str, timeout: int, mountpoint: Path | None = None,
+    caller: tuple[int, int, tuple[int, ...]] | None = None,
 ) -> ServiceCheck:
     label, action = "NFS mount", f"Inspecting {export}"
     retain = mountpoint is not None
@@ -109,6 +247,7 @@ def _nfs_mount_check(
     nfs_files: tuple[str, ...] | None = None
     nfs_context: str | None = None
     nfs_mount_mode: Literal["rw", "ro"] | None = None
+    nfs_copy_path: str | None = None
     mounted = False
     may_cleanup = not retain
     try:
@@ -197,13 +336,22 @@ def _nfs_mount_check(
                 status = "success"
             else:
                 summary = f"{export}: mounted, but listing failed ({identity}); see evidence"
+            if retain and caller is not None:
+                nfs_copy_path, copy_error, copy_evidence = _nfs_copy_if_restricted(mountpoint, *caller)
+                evidence.append(f"NFS local access and copy: {copy_evidence}")
+                if copy_error:
+                    status = "error"
+                    summary += f"; {copy_error}"
+                elif nfs_copy_path:
+                    summary += f"; copied to {nfs_copy_path}"
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        status = "error"
         evidence.append(f"NFS inspection failed: {exc}")
         summary = f"{export}: inspection failed: {exc}"
     finally:
         if directory is not None and may_cleanup:
             try:
-                if retain and mounted and mountpoint is not None:
+                if retain and mounted and mountpoint is not None and nfs_copy_path is None:
                     mode = "read-write requested; server permissions apply" if mounted_mode == "rw" else "read-only"
                     retained_mountpoint = str(mountpoint)
                     nfs_mount_mode = mounted_mode
@@ -220,8 +368,10 @@ def _nfs_mount_check(
                         status = "error"
                         summary += f"; unmount failed, mount remains at {mountpoint}"
                         retained_mountpoint = str(mountpoint)
+                        if retain and mounted:
+                            nfs_mount_mode = mounted_mode
                         mountpoint = None
-                if mountpoint is not None and not (retain and mounted):
+                if mountpoint is not None and not (retain and mounted and nfs_copy_path is None):
                     directory.chmod(0o700)
                     if mountpoint.exists():
                         mountpoint.rmdir()
@@ -234,6 +384,7 @@ def _nfs_mount_check(
     return ServiceCheck(
         label, action, status, "\n".join(evidence), summary, mountpoint=retained_mountpoint,
         nfs_files=nfs_files, nfs_context=nfs_context, nfs_mount_mode=nfs_mount_mode,
+        nfs_copy_path=nfs_copy_path,
     )
 
 
@@ -377,7 +528,7 @@ def run_service_checks(
         exports = _nfs_exports(check.details) if check.status == "success" else None
         if exports:
             for export, _ in exports:
-                on_start(label, f"Inspecting {export}")
+                on_start(label, f"Inspecting and checking access to {export}")
                 record((mount_check or _nfs_mount_check)(result.target, export, timeout))
 
     for service in result.services:

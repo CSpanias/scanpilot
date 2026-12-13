@@ -1,6 +1,7 @@
 import io
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +14,45 @@ from scanpilot.service_checks import ServiceCheck
 
 
 class ServiceOutputTests(unittest.TestCase):
+    def test_nfs_copy_and_retained_mount_are_reported(self) -> None:
+        checks = (
+            ServiceCheck("NFS", "Listing", "success", "Export list for remote:\n/share *"),
+            ServiceCheck(
+                "NFS mount", "Inspecting /share", "error", "unmount failed",
+                "/share: unmount failed", mountpoint="/evidence/mount",
+                nfs_files=("file",), nfs_context="root; NFS default", nfs_mount_mode="rw",
+                nfs_copy_path="/evidence/copy",
+            ),
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("remote", Path(temp_dir), (2049,), (), (), (),
+                                (DetectedService(2049, "tcp", "nfs"),))
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                failures = _print_checks(
+                    result, 15, Console(file=stdout, width=150),
+                    Console(file=stderr, width=150), lambda *_: None,
+                )
+        self.assertEqual(failures, 1)
+        self.assertIn("Copied: /evidence/copy", stdout.getvalue())
+        self.assertIn("Mounted: /evidence/mount", stdout.getvalue())
+        self.assertNotIn("Original mount unmounted", stdout.getvalue())
+        self.assertIn("unmount failed", stderr.getvalue())
+
+        stdout = io.StringIO()
+        completed = replace(checks[1], status="success", mountpoint=None)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("remote", Path(temp_dir), (2049,), (), (), (),
+                                (DetectedService(2049, "tcp", "nfs"),))
+            with patch("scanpilot.cli.run_service_checks", return_value=(checks[0], completed)):
+                failures = _print_checks(
+                    result, 15, Console(file=stdout, width=150),
+                    Console(file=io.StringIO()), lambda *_: None,
+                )
+        self.assertEqual(failures, 0)
+        self.assertIn("Copied: /evidence/copy", stdout.getvalue())
+        self.assertIn("Original mount unmounted after copy", stdout.getvalue())
+
     def test_nfs_exports_are_grouped_with_separate_mount_and_unmount_lines(self) -> None:
         services = (DetectedService(2049, "tcp", "nlockmgr"),)
         path = "/home/kali/scans/remote/nfs-site_backups/mount"

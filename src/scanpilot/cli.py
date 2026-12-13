@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from textwrap import dedent
 from typing import Callable, Literal
@@ -361,6 +362,10 @@ def _print_nfs_exports(
             mode = "read-write requested; server permissions apply" if mount.nfs_mount_mode == "rw" else "read-only"
             line(f"Mounted: {mount.mountpoint} ({mode})", indent + 4)
             line(f"Unmount: sudo umount -- {shlex.quote(mount.mountpoint)}", indent + 4)
+        if mount.nfs_copy_path:
+            line(f"Copied: {mount.nfs_copy_path}", indent + 4)
+            if not mount.mountpoint:
+                line("Original mount unmounted after copy", indent + 4)
     for mount in mounts:
         if mount.action not in matched:
             line(mount.summary or mount.details, indent + 2, mount.status)
@@ -586,7 +591,8 @@ def _nfs_inspector(
                     try:
                         answer = console.input(Text(
                             f"{'Use sudo to mount' if not root else 'Mount'} and retain NFS exports on "
-                            f"{target} (try read-write, then read-only)? [y/N]: "
+                            f"{target} (try read-write, then read-only; copy restricted exports "
+                            "without a size limit)? [y/N]: "
                         )).strip().lower()
                     except EOFError:
                         message = f"{export}: input ended; sudo inspection skipped"
@@ -639,22 +645,25 @@ def _nfs_inspector(
                     f"{check.summary or check.details}; mount point may remain at {mountpoint}: {exc}. "
                     "Check it before removing or unmounting."
                 )
-                return ServiceCheck(label, action, "error", f"{check.details}\n{message}", message)
+                return replace(check, status="error", details=f"{check.details}\n{message}", summary=message)
             return check
 
+        caller = (os.getuid(), os.getgid(), tuple(os.getgroups()))
         if root:
-            return finish(_nfs_mount_check(target, export, timeout, mountpoint))
+            return finish(_nfs_mount_check(target, export, timeout, mountpoint, caller))
 
         script = (
             "import dataclasses, json, sys; "
             "from pathlib import Path; "
             "from scanpilot.service_checks import _nfs_mount_check; "
             "print(json.dumps(dataclasses.asdict(_nfs_mount_check(sys.argv[1], sys.argv[2], "
-            "int(sys.argv[3]), Path(sys.argv[4])))))"
+            "int(sys.argv[3]), Path(sys.argv[4]), "
+            "(int(sys.argv[5]), int(sys.argv[6]), tuple(json.loads(sys.argv[7])))))))"
         )
         try:
             completed = subprocess.run(
-                [sudo, "-n", "--", sys.executable, "-c", script, target, export, str(timeout), str(mountpoint)],
+                [sudo, "-n", "--", sys.executable, "-c", script, target, export, str(timeout), str(mountpoint),
+                 str(caller[0]), str(caller[1]), json.dumps(caller[2])],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
             )
         except OSError as exc:
@@ -683,6 +692,7 @@ def _nfs_inspector(
                 )
                 or (data.get("nfs_context") is not None and not isinstance(data["nfs_context"], str))
                 or data.get("nfs_mount_mode") not in {None, "rw", "ro"}
+                or (data.get("nfs_copy_path") is not None and not isinstance(data["nfs_copy_path"], str))
             ):
                 raise ValueError("unexpected response")
             return finish(ServiceCheck(
@@ -690,6 +700,7 @@ def _nfs_inspector(
                 mountpoint=data.get("mountpoint"),
                 nfs_files=tuple(data["nfs_files"]) if data.get("nfs_files") is not None else None,
                 nfs_context=data.get("nfs_context"), nfs_mount_mode=data.get("nfs_mount_mode"),
+                nfs_copy_path=data.get("nfs_copy_path"),
             ))
         except (ValueError, TypeError) as exc:
             message = f"{export}: invalid sudo inspection response: {exc}"

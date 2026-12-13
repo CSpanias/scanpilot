@@ -120,6 +120,37 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertIn("tcp-ports.nmap", text)
         self.assertIn("tcp-services.nmap", text)
 
+    def test_port_111_is_hidden_from_tcp_and_udp_tables(self) -> None:
+        for protocol in ("tcp", "udp"):
+            with self.subTest(protocol=protocol):
+                output = io.StringIO()
+                console = Console(file=output, width=150)
+                services = (
+                    ServiceObservation(DetectedService(111, protocol, "rpcbind"), "RPC"),
+                    ServiceObservation(DetectedService(2049, protocol, "nfs"), "NFS"),
+                )
+                _print_ports("host", PortDiscovery(protocol, services), console)
+                _print_services("host", ServiceDetection(protocol, services), console)
+                text = output.getvalue()
+                self.assertNotIn(f"111/{protocol}", text)
+                self.assertIn(f"2049/{protocol}", text)
+                self.assertIn("1 low-priority ports omitted", text)
+                self.assertIn(f"{protocol}-ports.nmap", text)
+                self.assertIn(f"{protocol}-services.nmap", text)
+
+    def test_port_111_is_hidden_when_ambiguous_or_missing_from_service_results(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, width=150)
+        _print_ports("host", PortDiscovery("udp", (), (111, 2049)), console)
+        _print_services("host", ServiceDetection("tcp", (), missing_ports=(111, 2049)), console)
+        text = output.getvalue()
+        self.assertNotIn("111/udp", text)
+        self.assertNotIn("111/tcp", text)
+        self.assertIn("2049/udp", text)
+        self.assertIn("2049/tcp", text)
+        self.assertIn("udp-ports.nmap", text)
+        self.assertIn("tcp-services.nmap", text)
+
     def test_version_table_hides_ssh_host_keys_but_keeps_other_script_results(self) -> None:
         output = io.StringIO()
         detection = ServiceDetection("tcp", (ServiceObservation(

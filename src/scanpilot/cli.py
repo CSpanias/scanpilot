@@ -175,6 +175,8 @@ def _compact_output(value: str, limit: int = 240) -> str:
 
 
 def _is_low_priority_table_port(service: DetectedService) -> bool:
+    if service.port == 111:
+        return True
     if service.protocol != "tcp":
         return False
     if service.port in {135, 139, 47001}:
@@ -210,12 +212,15 @@ def _print_ports(target: str, discovery: PortDiscovery, console: Console) -> Non
             Text(_compact_output(service.name)),
         )
     for port in discovery.ambiguous:
+        if port == 111:
+            hidden_count += 1
+            continue
         table.add_row(f"{port}/udp", Text("open|filtered (ambiguous)", style="yellow"), "-")
     parts = [heading, description, table]
     if hidden_count:
         parts.append(Text(
             f"Not all ports are shown ({hidden_count} low-priority ports omitted); "
-            "see tcp-ports.nmap for full details.",
+            f"see {discovery.protocol}-ports.nmap for full details.",
             style="dim",
         ))
     console.print(Group(*parts))
@@ -257,6 +262,9 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
                 Text(_compact_output(script.output) or "(no output)"),
             )
     for port in detection.missing_ports:
+        if port == 111:
+            hidden_count += 1
+            continue
         table.add_row(
             f"{port}/{detection.protocol}", "-",
             Text("Not reported open in service scan", style="yellow"),

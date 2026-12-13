@@ -65,9 +65,9 @@ For each target, ScanPilot:
 
 1. Checks host availability with Nmap host discovery (`-sn`). If no probe receives a response, warns and continues rather than assuming the host is down.
 2. Runs a full TCP connect scan (`-sT -p-`) with `-Pn`, including when discovery receives no response. Open or closed TCP ports provide a later response indication. Immediately displays confirmed open ports and any unverified Nmap port-based service hints.
-3. Runs default scripts and version detection (`-sC -sV`) only on TCP ports reported `open`, then displays detected services, version information and concise script output before additional checks. Open ports and service results are displayed in tables; low-priority Windows RPC, NetBIOS, and HTTPAPI ports are omitted from the tables with a note pointing to the Nmap evidence. SSH host-key fingerprints are also omitted from the terminal, but all full script output is preserved in the Nmap evidence.
+3. Runs default scripts and version detection (`-sC -sV`) only on TCP ports reported `open`, then displays detected services, version information and concise script output before additional checks. Open ports and service results are displayed in tables; port 111 and low-priority Windows RPC, NetBIOS, and HTTPAPI ports are omitted from the tables with a note pointing to the Nmap evidence. SSH host-key fingerprints are also omitted from the terminal, but all full script output is preserved in the Nmap evidence.
 4. If `--udp` is enabled, scans the selected common UDP ports, immediately displays the results, then runs `-sC -sV` only on UDP ports reported `open` and displays the results.
-5. Reports `open|filtered` UDP ports separately as ambiguous, not confirmed open.
+5. Reports `open|filtered` UDP ports separately as ambiguous, not confirmed open. Port 111 is omitted from the tables for both protocols.
 6. Runs unauthenticated service checks and displays their results.
 7. After scanning, prompts to run ffuf for each HTTP or HTTPS service identified by Nmap, except WinRM-related ports 5985, 5986 and 47001.
 8. After service checks and web enumeration finish, offers optional recursive downloads for successful FTP logins.

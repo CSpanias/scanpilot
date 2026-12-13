@@ -320,7 +320,7 @@ class ConsoleOutputTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertIn(f"{'21/tcp':<11} {'ftp':<12} Login accepted.", stdout.getvalue())
-        self.assertIn(f"{'22/tcp':<11} {'ssh':<12} Credentials required", stdout.getvalue())
+        self.assertNotIn(f"{'22/tcp':<11} {'ssh':<12} Credentials required", stdout.getvalue())
 
     def test_service_check_errors_are_reported_without_marking_scan_failed(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -389,7 +389,7 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertRegex(run_directories[0], r"^192\.0\.2\.10_\d{8}-\d{6}$")
         self.assertIn("192.0.2.10: Full TCP port scan", stdout.getvalue())
-        self.assertIn("22/tcp", stdout.getvalue())
+        self.assertIn("No additional automated checks for detected ports.", stdout.getvalue())
         self.assertIn("1 completed, 0 failed", stdout.getvalue())
         self.assertTrue(stdout.getvalue().startswith(f"ScanPilot {__version__}\n\n[Scan Configuration]"))
         self.assertIn("[Scan Configuration]\n\n[*] 1 target(s)", stdout.getvalue())

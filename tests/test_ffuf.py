@@ -161,7 +161,7 @@ class FfufTests(unittest.TestCase):
         self.assertEqual(prompt.call_count, 2)
         run.assert_called_once()
         self.assertIn("http://192.0.2.10:80", str(prompt.call_args_list[0].args[0]))
-        self.assertIn("80/tcp", stdout.getvalue())
+        self.assertIn("ffuf: 0 result(s)", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 
     def test_ffuf_failures_are_reported(self) -> None:

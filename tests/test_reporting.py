@@ -65,10 +65,9 @@ class ServiceOutputTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), "")
         self.assertIn(f"{'21/tcp':<11} {'ftp':<12} Anonymous login rejected (anonymous, ftp)", text)
         self.assertIn("✔ 21/tcp", text)
-        self.assertIn("! 22/tcp", text)
+        self.assertNotIn("22/tcp", text)
         self.assertIn("● 80/tcp", text)
         self.assertIn("● 111/tcp", text)
-        self.assertIn(f"{'22/tcp':<11} {'ssh':<12} Credentials required", text)
         self.assertIn(f"{'80/tcp':<11} {'http':<12} Apache: 2.4.18; HTML5; HTTPServer:", text)
         self.assertIn(f"{'111/tcp':<11} {'rpcbind':<12} RPC services: portmapper, mountd, nfs, nlockmgr", text)
         self.assertIn(f"{'2049/tcp':<11} {'nfs':<12} Exports: /mnt/share (*)", text)
@@ -79,15 +78,56 @@ class ServiceOutputTests(unittest.TestCase):
         self.assertNotIn("530 Login incorrect", text)
         self.assertIn(whatweb, evidence)
         self.assertIn(rpc, evidence)
+        self.assertIn("SSH 22/tcp", evidence)
 
-    def test_udp_ambiguous_and_unknown_open_ports_remain_visible(self) -> None:
+    def test_no_automated_checks_are_reported_without_port_rows(self) -> None:
         output = io.StringIO()
         result = ScanResult("192.0.2.10", Path("test"), (1234,), (), (161,), (), ())
         failures = _print_checks(result, 10, Console(file=output), Console(file=io.StringIO()), lambda *_: None)
         self.assertEqual(failures, 0)
-        self.assertIn(f"{'1234/tcp':<11} unknown", output.getvalue())
-        self.assertIn(f"{'161/udp':<11} unknown", output.getvalue())
-        self.assertIn("open|filtered (ambiguous)", output.getvalue())
+        self.assertNotIn("1234/tcp", output.getvalue())
+        self.assertNotIn("161/udp", output.getvalue())
+        self.assertIn("No additional automated checks for detected ports.", output.getvalue())
+
+    def test_only_automated_checks_are_shown_and_skipped_entries_are_preserved(self) -> None:
+        services = (
+            DetectedService(21, "tcp", "ftp"),
+            DetectedService(22, "tcp", "ssh"),
+            DetectedService(135, "tcp", "msrpc"),
+            DetectedService(445, "tcp", "microsoft-ds"),
+            DetectedService(990, "tcp", "ftps", True),
+            DetectedService(2049, "tcp", "nfs"),
+        )
+        checks = (
+            ServiceCheck("FTP 21/tcp", "Checking anonymous login", "negative", "rejected"),
+            ServiceCheck("SSH 22/tcp", "Login", "skipped", "Credentials required"),
+            ServiceCheck("MSRPC 135/tcp", "Service check", "skipped", "No automated check"),
+            ServiceCheck("MICROSOFT-DS 445/tcp", "Listing shares", "error", "access denied"),
+            ServiceCheck("FTP 990/tcp", "Checking anonymous login", "skipped", "FTPS unsupported"),
+            ServiceCheck("NFS", "Listing exports", "success", "Export list for host:\n/share *"),
+            ServiceCheck("NFS mount", "Inspecting /share", "skipped", "sudo inspection declined"),
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("host", Path(temp_dir), tuple(s.port for s in services), (), (161,), (), services)
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                failures = _print_checks(
+                    result, 15, Console(file=stdout, width=200),
+                    Console(file=stderr, width=200), lambda *_: None,
+                )
+            evidence = (Path(temp_dir) / "service-checks.txt").read_text(encoding="utf-8")
+        self.assertEqual(failures, 1)
+        self.assertIn("21/tcp", stdout.getvalue())
+        self.assertIn("2049/tcp", stdout.getvalue())
+        self.assertIn("sudo inspection declined", stdout.getvalue())
+        self.assertIn("445/tcp", stderr.getvalue())
+        self.assertIn("access denied", stderr.getvalue())
+        for port in ("22/tcp", "135/tcp", "990/tcp", "161/udp"):
+            self.assertNotIn(port, stdout.getvalue())
+            self.assertNotIn(port, stderr.getvalue())
+        self.assertIn("SSH 22/tcp", evidence)
+        self.assertIn("MSRPC 135/tcp", evidence)
+        self.assertIn("FTP 990/tcp", evidence)
 
     def test_mountd_only_shows_host_export_check_errors(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()

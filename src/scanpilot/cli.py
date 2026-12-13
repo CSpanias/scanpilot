@@ -322,8 +322,20 @@ def _print_checks(
     ]
     nfs_detected = any(service.name == "nfs" for service in result.services)
     mountd_exports_shown = False
+    displayed = 0
     for port, protocol in ports:
         service = detected.get((port, protocol), DetectedService(port, protocol, "unknown"))
+        if service.name == "nfs":
+            labels = {"NFS"}
+        elif service.name in {"rpcbind", "nlockmgr", "mountd"}:
+            labels = {"RPC", "NFS"} if service.name == "mountd" else {"RPC"}
+        else:
+            labels = {f"{service.name.upper()} {port}/{protocol}"}
+        if service.name == "ftps" or not any(
+            check.service in labels and check.action not in {"Login", "Service check"}
+            for check in checks
+        ):
+            continue
         status, details = summarize_service(service, checks)
         if (
             service.name == "mountd"
@@ -368,17 +380,9 @@ def _print_checks(
         destination.print(Text.assemble(
             (symbol, style), f" {port_label:<11} {service.name:<12} {details}"
         ))
-    for port in result.udp_ambiguous:
-        port_label = f"{port}/udp"
-        console.print(Text.assemble(
-            ("!", "yellow"), f" {port_label:<11} {'unknown':<12} open|filtered (ambiguous)"
-        ))
-    if not ports and not result.udp_ambiguous:
-        console.print(Text("No confirmed open ports.", style="dim"))
-    elif not result.tcp_open:
-        console.print(Text("No confirmed open TCP ports.", style="dim"))
-    if (result.directory / "udp-ports.xml").exists() and not result.udp_open:
-        console.print(Text("No confirmed open UDP ports.", style="dim"))
+        displayed += 1
+    if not displayed:
+        console.print(Text("No additional automated checks for detected ports.", style="dim"))
     failures += len(parse_errors)
     return failures
 

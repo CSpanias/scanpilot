@@ -170,9 +170,75 @@ class NmapXmlTests(unittest.TestCase):
                     if expected:
                         self.assertEqual(services[0].name, "microsoft-ds")
                     elif state == "open" and method == "table":
-                        self.assertEqual(services[0].name, "unknown")
+                        self.assertEqual(services[0].name, "microsoft-ds")
+                        self.assertTrue(services[0].port_guess)
                     elif state == "open":
                         self.assertEqual(services[0].name, "http")
+
+    def test_ftp_script_evidence_requires_success_and_does_not_override_probed_services(self) -> None:
+        cases = (
+            ("open", "ftp", "table", "Anonymous FTP login allowed (FTP code 230)", True),
+            ("open", "ftp", "table", "Anonymous FTP login denied", False),
+            ("open", "http", "probed", "Anonymous FTP login allowed", False),
+            ("closed", "ftp", "table", "Anonymous FTP login allowed", False),
+        )
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            path = Path(temp_dir) / "services.xml"
+            for state, name, method, output, expected in cases:
+                with self.subTest(state=state, name=name, output=output):
+                    path.write_text(
+                        f'<nmaprun><host><ports><port protocol="tcp" portid="21">'
+                        f'<state state="{state}"/><service name="{name}" method="{method}"/>'
+                        f'<script id="ftp-anon" output="{output}"/>'
+                        '</port></ports></host></nmaprun>', encoding="utf-8",
+                    )
+                    services = _read_services(path, "tcp")
+                    self.assertEqual(any(service.ftp_script_evidence for service in services), expected)
+                    if expected:
+                        self.assertEqual(services[0].name, "ftp")
+                    elif state == "open" and method == "table":
+                        self.assertEqual(services[0].name, "ftp")
+                        self.assertTrue(services[0].port_guess)
+                    elif state == "open":
+                        self.assertEqual(services[0].name, "http")
+
+    def test_standard_port_hints_respect_protocol_state_and_probed_services(self) -> None:
+        cases = (
+            ("tcp", 21, "ftp"), ("tcp", 53, "domain"), ("udp", 53, "domain"),
+            ("tcp", 80, "http"), ("tcp", 111, "rpcbind"), ("udp", 111, "rpcbind"),
+            ("tcp", 139, "netbios-ssn"), ("tcp", 443, "https"),
+            ("tcp", 445, "microsoft-ds"), ("tcp", 2049, "nfs"),
+            ("udp", 2049, "nfs"), ("tcp", 6379, "redis"),
+            ("tcp", 8008, "http"), ("tcp", 8080, "http"), ("tcp", 8443, "https"),
+        )
+        ports = "".join(
+            f'<port protocol="{proto}" portid="{port}"><state state="open"/>'
+            '<service name="unknown" method="table"/></port>'
+            for proto, port, _ in cases
+        )
+        ports += (
+            '<port protocol="udp" portid="445"><state state="open"/></port>'
+            '<port protocol="tcp" portid="9999"><state state="open"/></port>'
+            '<port protocol="tcp" portid="80"><state state="closed"/></port>'
+        )
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            path = Path(temp_dir) / "services.xml"
+            path.write_text(f"<nmaprun><host><ports>{ports}</ports></host></nmaprun>", encoding="utf-8")
+            services = _read_services(path, "tcp") + _read_services(path, "udp")
+            for proto, port, name in cases:
+                service = next(item for item in services if item.protocol == proto and item.port == port)
+                self.assertEqual(service.name, name)
+                self.assertTrue(service.port_guess)
+                self.assertEqual(service.tls, port in {443, 8443})
+            self.assertEqual(next(item for item in services if item.port == 9999).name, "unknown")
+            self.assertEqual(next(item for item in services if item.protocol == "udp" and item.port == 445).name, "unknown")
+            self.assertEqual(_web_services(services), ())
+            path.write_text(
+                '<nmaprun><host><ports><port protocol="tcp" portid="445">'
+                '<state state="open"/><service name="http" method="probed"/>'
+                '</port></ports></host></nmaprun>', encoding="utf-8",
+            )
+            self.assertEqual(_read_services(path, "tcp"), (DetectedService(445, "tcp", "http"),))
 
     def test_target_folder_name_is_safe(self) -> None:
         self.assertEqual(target_directory_name("2001:db8::1"), "2001_db8__1")
@@ -183,6 +249,40 @@ class NmapXmlTests(unittest.TestCase):
 
 
 class ScanWorkflowTests(unittest.TestCase):
+    def test_port_hints_reach_tcp_and_udp_version_callbacks(self) -> None:
+        detections = []
+
+        def fake_nmap(command, **_kwargs):
+            output = Path(command[command.index("-oA") + 1])
+            if "-sn" in command:
+                xml = '<nmaprun><runstats><hosts up="0" down="1" total="1"/></runstats></nmaprun>'
+            else:
+                proto, port = ("udp", 53) if "-sU" in command else ("tcp", 445)
+                xml = (
+                    f'<nmaprun><host><ports><port protocol="{proto}" portid="{port}">'
+                    '<state state="open"/><service name="unknown" method="table"/>'
+                    '</port></ports></host></nmaprun>'
+                )
+            output.with_suffix(".xml").write_text(xml, encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.scanner.shutil.which", return_value="nmap"),
+                patch("scanpilot.scanner.subprocess.run", side_effect=fake_nmap),
+            ):
+                result = scan_target(
+                    target="192.0.2.10", directory=Path(temp_dir) / "target",
+                    timing=3, timeout=60, udp=True, udp_top_ports=100,
+                    on_services=detections.append,
+                )
+        self.assertEqual(
+            result.services,
+            (DetectedService(445, "tcp", "microsoft-ds", port_guess=True),
+             DetectedService(53, "udp", "domain", port_guess=True)),
+        )
+        self.assertEqual([item.services[0].service for item in detections], list(result.services))
+
     def test_smb_host_evidence_reaches_results_and_version_callback(self) -> None:
         detections = []
 

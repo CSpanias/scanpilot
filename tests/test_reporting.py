@@ -13,6 +13,69 @@ from scanpilot.service_checks import ServiceCheck
 
 
 class ServiceOutputTests(unittest.TestCase):
+    def test_port_hint_is_visible_and_saved_with_check_evidence(self) -> None:
+        service = DetectedService(445, "tcp", "microsoft-ds", port_guess=True)
+        check = ServiceCheck("MICROSOFT-DS 445/tcp", "Listing shares", "error", "access denied")
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("host", Path(temp_dir), (445,), (), (), (), (service,))
+            with patch("scanpilot.cli.run_service_checks", return_value=(check,)):
+                failures = _print_checks(
+                    result, 15, Console(file=io.StringIO()), Console(file=output, width=200),
+                    lambda *_: None,
+                )
+            evidence = (Path(temp_dir) / "service-checks.txt").read_text(encoding="utf-8")
+        self.assertEqual(failures, 1)
+        self.assertIn("Standard port hint; service unconfirmed", output.getvalue())
+        self.assertIn("445/tcp microsoft-ds (standard port hint; unconfirmed)", evidence)
+
+    def test_rpc_discovered_nfs_is_reported_as_host_level_without_inventing_port(self) -> None:
+        services = (DetectedService(111, "tcp", "rpcbind"), DetectedService(2049, "tcp", "nlockmgr"))
+        rpc = ServiceCheck(
+            "RPC", "Listing registered RPC services", "success",
+            "program vers proto port service\n100003 3 tcp 2049 nfs\n100005 3 tcp 2049 mountd",
+        )
+        for nfs in (
+            ServiceCheck("NFS", "Listing exports", "success", "Export list for host:\n/site_backups (everyone)"),
+            ServiceCheck("NFS", "Listing exports", "error", "showmount not found on PATH."),
+            ServiceCheck("NFS", "Listing exports", "success", "unexpected output"),
+        ):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+                result = ScanResult("host", Path(temp_dir), (111, 2049), (), (), (), services)
+                with patch("scanpilot.cli.run_service_checks", return_value=(rpc, nfs)):
+                    failures = _print_checks(
+                        result, 15, Console(file=stdout, width=200),
+                        Console(file=stderr, width=200), lambda *_: None,
+                    )
+            text = stdout.getvalue() + stderr.getvalue()
+            self.assertIn("NFS (host)", text)
+            if nfs.status == "error" or nfs.details == "unexpected output":
+                self.assertEqual(failures, 1)
+                self.assertIn("NFS (host)", stderr.getvalue())
+            else:
+                self.assertEqual(failures, 0)
+                self.assertIn("/site_backups (everyone)", text)
+
+    def test_rpc_discovered_nfs_mount_failure_is_reported_and_counted(self) -> None:
+        services = (DetectedService(111, "tcp", "rpcbind"),)
+        checks = (
+            ServiceCheck("RPC", "Listing", "success", "program vers proto port service\n100003 3 tcp 2049 nfs"),
+            ServiceCheck("NFS", "Listing", "success", "Export list for host:\n/share *"),
+            ServiceCheck("NFS mount", "Inspecting /share", "error", "mount failed"),
+        )
+        errors = io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("host", Path(temp_dir), (111,), (), (), (), services)
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                failures = _print_checks(
+                    result, 15, Console(file=io.StringIO()), Console(file=errors, width=200),
+                    lambda *_: None,
+                )
+        self.assertEqual(failures, 1)
+        self.assertIn("NFS (host)", errors.getvalue())
+        self.assertIn("mount failed", errors.getvalue())
+
     def test_user_sample_renders_concise_per_port_results_and_keeps_raw_evidence(self) -> None:
         services = (
             DetectedService(21, "tcp", "ftp"),

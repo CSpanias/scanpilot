@@ -2,7 +2,7 @@ import re
 from typing import Literal
 
 from .scanner import DetectedService
-from .service_checks import ServiceCheck, _nfs_exports
+from .service_checks import ServiceCheck, _nfs_exports, _rpc_rows
 
 Status = Literal["success", "negative", "skipped", "error"]
 
@@ -50,21 +50,19 @@ def _nfs_summary(output: str) -> str | None:
     exports = _nfs_exports(output)
     if exports is None:
         return None
-    entries = [f"{path} ({clients})" if clients else path for path, clients in exports]
+    entries = [
+        f"{path} {clients}" if clients.startswith("(") and clients.endswith(")")
+        else f"{path} ({clients})" if clients else path
+        for path, clients in exports
+    ]
     return f"Exports: {', '.join(entries)}" if entries else "No exports listed"
 
 
 def _rpc_summary(output: str, service: DetectedService) -> str | None:
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-    if not lines or not re.match(r"^program\s+vers\s+proto\s+port\s+service\b", lines[0]):
+    parsed = _rpc_rows(output)
+    if parsed is None:
         return None
-    rows: list[tuple[str, str, int, str]] = []
-    for line in lines[1:]:
-        fields = line.split()
-        if len(fields) not in {4, 5} or not fields[0].isdigit() or not fields[1].isdigit() or not fields[3].isdigit():
-            return None
-        name = fields[4] if len(fields) == 5 else f"program {fields[0]}"
-        rows.append((fields[1], fields[2], int(fields[3]), name))
+    rows = [(version, protocol, port, name) for _, version, protocol, port, name in parsed]
     if service.name == "rpcbind":
         names = list(dict.fromkeys(row[3] for row in rows if row[3] != "-"))
         return f"RPC services: {', '.join(names)}" if names else "No RPC services listed"

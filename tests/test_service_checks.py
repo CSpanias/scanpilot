@@ -24,6 +24,76 @@ from scanpilot.service_checks import (
 
 
 class ServiceCheckTests(unittest.TestCase):
+    def test_rpc_registration_triggers_nfs_once_with_misidentified_port(self) -> None:
+        services = (
+            DetectedService(111, "tcp", "rpcbind"),
+            DetectedService(2049, "tcp", "nlockmgr"),
+            DetectedService(2049, "udp", "nfs"),
+        )
+        result = ScanResult("remote", Path("test"), (111, 2049), (2049,), (), (), services)
+        rpc = (
+            "program vers proto port service\n"
+            "100000 4 tcp 111 portmapper\n"
+            "100003 3 tcp 2049 nfs\n"
+            "100005 3 tcp 2049 mountd\n"
+        )
+        calls = []
+
+        def fake_command(label, action, program, args, timeout):
+            calls.append(program)
+            return ServiceCheck(label, action, "success", rpc if program == "rpcinfo" else
+                                "Export list for remote:\n/site_backups (everyone)")
+
+        inspection = ServiceCheck("NFS mount", "Inspecting /site_backups", "skipped", "declined")
+        mount = MagicMock(return_value=inspection)
+        with patch("scanpilot.service_checks._command_check", side_effect=fake_command):
+            checks = run_service_checks(result, 10, lambda *_: None, lambda _: None, mount)
+        self.assertEqual(calls, ["rpcinfo", "showmount"])
+        self.assertEqual([check.service for check in checks], ["RPC", "NFS", "NFS mount"])
+        mount.assert_called_once_with("remote", "/site_backups", 10)
+
+    def test_rpc_nfs_fallback_requires_valid_successful_registration(self) -> None:
+        result = ScanResult(
+            "remote", Path("test"), (111,), (), (), (), (DetectedService(111, "tcp", "rpcbind"),)
+        )
+        header = "program vers proto port service\n"
+        cases = (
+            ("success", header + "100000 4 tcp 111 portmapper\n"),
+            ("success", header + "100000 4 tcp 111 nfs\n"),
+            ("success", header + "100003 3 tcp bad nfs\n"),
+            ("error", header + "100003 3 tcp 2049 nfs\n"),
+        )
+        for status, output in cases:
+            with self.subTest(status=status, output=output):
+                with patch("scanpilot.service_checks._command_check") as run:
+                    run.return_value = ServiceCheck("RPC", "Listing", status, output)
+                    run_service_checks(result, 10, lambda *_: None, lambda _: None)
+                    self.assertEqual(run.call_count, 1)
+
+    def test_mountd_rpc_registration_without_name_triggers_nfs_once_in_either_order(self) -> None:
+        rpc = "program vers proto port service\n100005 3 tcp 20048\n"
+        for services in (
+            (DetectedService(111, "tcp", "rpcbind"), DetectedService(20048, "tcp", "mountd")),
+            (DetectedService(20048, "tcp", "mountd"), DetectedService(111, "tcp", "rpcbind")),
+        ):
+            result = ScanResult("remote", Path("test"), (111, 20048), (), (), (), services)
+            with patch("scanpilot.service_checks._command_check") as run:
+                run.side_effect = lambda label, action, program, args, timeout: ServiceCheck(
+                    label, action, "success", rpc if program == "rpcinfo" else "Export list for remote:"
+                )
+                run_service_checks(result, 10, lambda *_: None, lambda _: None)
+            self.assertEqual([call.args[2] for call in run.call_args_list].count("showmount"), 1)
+            self.assertEqual([call.args[2] for call in run.call_args_list].count("rpcinfo"), 1)
+
+    def test_hinted_smb_runs_check_on_445_without_host_evidence(self) -> None:
+        service = DetectedService(445, "tcp", "microsoft-ds", port_guess=True)
+        result = ScanResult("remote", Path("test"), (445,), (), (), (), (service,))
+        with patch("scanpilot.service_checks._command_check") as run:
+            run.return_value = ServiceCheck("MICROSOFT-DS 445/tcp", "Listing", "error", "denied")
+            run_service_checks(result, 10, lambda *_: None, lambda _: None)
+        self.assertEqual(run.call_args.args[2], "smbclient")
+        self.assertEqual(run.call_args.args[3][-2:], ["-p", "445"])
+
     def test_ftp_lists_root_and_continues_without_downloading(self) -> None:
         client = MagicMock()
         client.retrlines.side_effect = lambda command, callback: [callback(f"entry-{i}") for i in range(8)]

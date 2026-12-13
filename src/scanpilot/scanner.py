@@ -34,6 +34,8 @@ class DetectedService:
     name: str
     tls: bool = False
     smb_host_evidence: bool = False
+    ftp_script_evidence: bool = False
+    port_guess: bool = False
 
 
 @dataclass(frozen=True)
@@ -189,6 +191,24 @@ def _read_services(
     except (OSError, ET.ParseError) as exc:
         raise ScanError(f"Cannot read Nmap XML output {xml_path}: {exc}") from exc
 
+    hints = {
+        ("tcp", 21): ("ftp", False),
+        ("tcp", 53): ("domain", False),
+        ("udp", 53): ("domain", False),
+        ("tcp", 80): ("http", False),
+        ("tcp", 111): ("rpcbind", False),
+        ("udp", 111): ("rpcbind", False),
+        ("tcp", 139): ("netbios-ssn", False),
+        ("tcp", 443): ("https", True),
+        ("tcp", 445): ("microsoft-ds", False),
+        ("tcp", 2049): ("nfs", False),
+        ("udp", 2049): ("nfs", False),
+        ("tcp", 6379): ("redis", False),
+        ("tcp", 8008): ("http", False),
+        ("tcp", 8080): ("http", False),
+        ("tcp", 8443): ("https", True),
+    }
+    smb_evidence = protocol == "tcp" and _has_smb_host_evidence(root)
     services: set[DetectedService] = set()
     for port in root.findall(f".//port[@protocol='{protocol}']"):
         state = port.find("state")
@@ -201,22 +221,31 @@ def _read_services(
             if service.get("method") != "table":
                 name = service.get("name", "").lower() or "unknown"
             tls = service.get("tunnel") == "ssl"
+        ftp_script_evidence = (
+            protocol == "tcp" and service is not None
+            and service.get("method") == "table"
+            and service.get("name", "").lower() == "ftp"
+            and any(
+                script.get("output", "").startswith("Anonymous FTP login allowed")
+                for script in port.findall("./script[@id='ftp-anon']")
+            )
+        )
+        if ftp_script_evidence:
+            name = "ftp"
         try:
             port_number = int(port.attrib["portid"])
         except (KeyError, ValueError) as exc:
             raise ScanError(f"Invalid port entry in Nmap XML output {xml_path}") from exc
-        services.add(DetectedService(port_number, protocol, name, tls))
-    if protocol == "tcp" and _has_smb_host_evidence(root):
-        port = root.find("./host/ports/port[@protocol='tcp'][@portid='445']")
-        if port is not None:
-            state, service = port.find("state"), port.find("service")
-            if (
-                state is not None and state.get("state") == "open"
-                and service is not None and service.get("method") == "table"
-                and service.get("name", "").lower() == "microsoft-ds"
-            ):
-                services.discard(DetectedService(445, "tcp", "unknown", service.get("tunnel") == "ssl"))
-                services.add(DetectedService(445, "tcp", "microsoft-ds", smb_host_evidence=True))
+        smb_host_evidence = name == "unknown" and port_number == 445 and smb_evidence
+        hint = hints.get((protocol, port_number)) if name == "unknown" else None
+        if hint is not None:
+            name, hint_tls = hint
+            tls = tls or hint_tls
+        services.add(DetectedService(
+            port_number, protocol, name, tls, smb_host_evidence=smb_host_evidence,
+            ftp_script_evidence=ftp_script_evidence,
+            port_guess=hint is not None and not smb_host_evidence,
+        ))
     return tuple(sorted(services, key=lambda service: (service.port, service.name, service.tls)))
 
 
@@ -286,7 +315,7 @@ def _read_observations(
 def _web_services(services: tuple[DetectedService, ...]) -> tuple[WebService, ...]:
     web: set[WebService] = set()
     for service in services:
-        if service.protocol != "tcp" or not service.name.startswith("http"):
+        if service.protocol != "tcp" or not service.name.startswith("http") or service.port_guess:
             continue
         scheme: Literal["http", "https"] = (
             "https" if service.tls or service.name.startswith("https") else "http"
@@ -454,10 +483,12 @@ def scan_target(
     tcp_services = _read_services(directory / "tcp-services.xml", "tcp") if tcp_open else ()
     if tcp_open and on_services is not None:
         observations, scripts = _read_observations(directory / "tcp-services.xml", "tcp")
-        inferred = {service.port for service in tcp_services if service.smb_host_evidence}
+        inferred = {
+            service.port: service for service in tcp_services
+            if service.smb_host_evidence or service.ftp_script_evidence or service.port_guess
+        }
         observations = tuple(
-            replace(item, service=replace(item.service, smb_host_evidence=True))
-            if item.service.port in inferred else item
+            replace(item, service=inferred[item.service.port]) if item.service.port in inferred else item
             for item in observations
         )
         observed_ports = {item.service.port for item in observations}
@@ -509,6 +540,11 @@ def scan_target(
             udp_services = _read_services(directory / "udp-services.xml", "udp")
             if on_services is not None:
                 observations, scripts = _read_observations(directory / "udp-services.xml", "udp")
+                inferred = {service.port: service for service in udp_services if service.port_guess}
+                observations = tuple(
+                    replace(item, service=inferred[item.service.port]) if item.service.port in inferred else item
+                    for item in observations
+                )
                 observed_ports = {item.service.port for item in observations}
                 missing = tuple(port for port in udp_open if port not in observed_ports)
                 on_services(ServiceDetection("udp", observations, scripts, missing))

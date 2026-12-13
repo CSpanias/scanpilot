@@ -36,6 +36,25 @@ def _nfs_exports(output: str) -> list[tuple[str, str]] | None:
     return exports
 
 
+def _rpc_rows(output: str) -> list[tuple[str, str, str, int, str]] | None:
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines or not re.match(r"^program\s+vers\s+proto\s+port\s+service\b", lines[0]):
+        return None
+    rows = []
+    for line in lines[1:]:
+        fields = line.split()
+        if (
+            len(fields) not in {4, 5} or not fields[0].isdigit()
+            or not fields[1].isdigit() or not fields[3].isdigit()
+        ):
+            return None
+        rows.append((
+            fields[0], fields[1], fields[2], int(fields[3]),
+            fields[4] if len(fields) == 5 else f"program {fields[0]}",
+        ))
+    return rows
+
+
 def _nfs_command(
     args: list[str], timeout: int, uid: int | None = None, gid: int | None = None
 ) -> subprocess.CompletedProcess[str]:
@@ -299,6 +318,20 @@ def run_service_checks(
         checks.append(check)
         on_result(check)
 
+    def check_nfs() -> None:
+        if "nfs" in host_checks:
+            return
+        host_checks.add("nfs")
+        label, action = "NFS", "Listing exports"
+        on_start(label, action)
+        check = _command_check(label, action, "showmount", ["-e", result.target], timeout)
+        record(check)
+        exports = _nfs_exports(check.details) if check.status == "success" else None
+        if exports:
+            for export, _ in exports:
+                on_start(label, f"Inspecting {export}")
+                record((mount_check or _nfs_mount_check)(result.target, export, timeout))
+
     for service in result.services:
         name, port, protocol = service.name, service.port, service.protocol
         label = f"{name.upper()} {port}/{protocol}"
@@ -324,25 +357,18 @@ def run_service_checks(
                 on_start(label, "Listing top-level entries")
                 record(_ftp_listing(result.target, port, check.username, timeout))
         elif name in {"nfs", "mountd"}:
-            if "nfs" in host_checks:
-                continue
-            host_checks.add("nfs")
-            label, action = "NFS", "Listing exports"
-            on_start(label, action)
-            check = _command_check(label, action, "showmount", ["-e", result.target], timeout)
-            record(check)
-            exports = _nfs_exports(check.details) if check.status == "success" else None
-            if exports:
-                for export, _ in exports:
-                    on_start(label, f"Inspecting {export}")
-                    record((mount_check or _nfs_mount_check)(result.target, export, timeout))
+            check_nfs()
         elif name in {"rpcbind", "nlockmgr"}:
             if "rpc" in host_checks:
                 continue
             host_checks.add("rpc")
             label, action = "RPC", "Listing registered RPC services"
             on_start(label, action)
-            record(_command_check(label, action, "rpcinfo", ["-p", result.target], timeout))
+            check = _command_check(label, action, "rpcinfo", ["-p", result.target], timeout)
+            record(check)
+            rows = _rpc_rows(check.details) if check.status == "success" else None
+            if rows is not None and any(row[0] in {"100003", "100005"} for row in rows):
+                check_nfs()
         elif name == "domain":
             action = "Querying root SOA"
             on_start(label, action)

@@ -237,6 +237,10 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
             name += " (TLS)"
         if service.smb_host_evidence:
             name += " (SMB host evidence; port unconfirmed)"
+        elif service.ftp_script_evidence:
+            name += " (FTP script evidence)"
+        elif service.port_guess:
+            name += " (standard port hint; unconfirmed)"
         elif item.guessed:
             name += " (port-based guess)"
         table.add_row(
@@ -304,10 +308,17 @@ def _print_checks(
     if checks:
         evidence = result.directory / "service-checks.txt"
         try:
+            hints = [
+                f"Service identification: {service.port}/{service.protocol} {service.name} "
+                "(standard port hint; unconfirmed)"
+                for service in result.services if service.port_guess
+            ]
             evidence.write_text(
                 "\n\n".join(
+                    hints + [
                     f"{check.service}: {check.action} [{check.status}]\n{check.details}"
                     for check in checks
+                    ]
                 ) + "\n",
                 encoding="utf-8",
             )
@@ -322,6 +333,7 @@ def _print_checks(
     ]
     nfs_detected = any(service.name == "nfs" for service in result.services)
     mountd_exports_shown = False
+    nfs_shown = False
     displayed = 0
     for port, protocol in ports:
         service = detected.get((port, protocol), DetectedService(port, protocol, "unknown"))
@@ -377,9 +389,34 @@ def _print_checks(
         port_label = f"{port}/{protocol}"
         if service.smb_host_evidence:
             details = f"SMB host-script evidence; port unconfirmed. {details}"
+        elif service.ftp_script_evidence:
+            details = f"FTP script evidence. {details}"
+        elif service.port_guess:
+            details = f"Standard port hint; service unconfirmed. {details}"
         destination.print(Text.assemble(
             (symbol, style), f" {port_label:<11} {service.name:<12} {details}"
         ))
+        if service.name == "nfs" or (
+            service.name == "mountd" and any(check.service == "NFS" for check in checks)
+            and (mountd_exports_shown or not any(check.service == "RPC" for check in checks))
+        ):
+            nfs_shown = True
+        displayed += 1
+    if not nfs_shown and any(check.service == "NFS" for check in checks):
+        status, details = summarize_service(DetectedService(0, "tcp", "nfs"), checks)
+        if status == "error" and details.startswith("Could not interpret tool output"):
+            parse_errors.add("NFS")
+        details = "".join(
+            char if char.isprintable() else f"\\x{ord(char):02x}" for char in details
+        )
+        symbol, style = {
+            "success": ("●", "red"),
+            "negative": ("✔", "green"),
+            "skipped": ("!", "yellow"),
+            "error": ("!", "yellow"),
+        }[status]
+        destination = errors if status == "error" else console
+        destination.print(Text.assemble((symbol, style), f" NFS (host)  {details}"))
         displayed += 1
     if not displayed:
         console.print(Text("No additional automated checks for detected ports.", style="dim"))

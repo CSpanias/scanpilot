@@ -235,7 +235,9 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
         name = _compact_output(service.name)
         if service.tls:
             name += " (TLS)"
-        if item.guessed:
+        if service.smb_host_evidence:
+            name += " (SMB host evidence; port unconfirmed)"
+        elif item.guessed:
             name += " (port-based guess)"
         table.add_row(
             f"{service.port}/{service.protocol}", Text(name),
@@ -361,6 +363,8 @@ def _print_checks(
         }[status]
         destination = errors if status == "error" else console
         port_label = f"{port}/{protocol}"
+        if service.smb_host_evidence:
+            details = f"SMB host-script evidence; port unconfirmed. {details}"
         destination.print(Text.assemble(
             (symbol, style), f" {port_label:<11} {service.name:<12} {details}"
         ))

@@ -4,7 +4,7 @@ import shlex
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -33,6 +33,7 @@ class DetectedService:
     protocol: Literal["tcp", "udp"]
     name: str
     tls: bool = False
+    smb_host_evidence: bool = False
 
 
 @dataclass(frozen=True)
@@ -205,7 +206,38 @@ def _read_services(
         except (KeyError, ValueError) as exc:
             raise ScanError(f"Invalid port entry in Nmap XML output {xml_path}") from exc
         services.add(DetectedService(port_number, protocol, name, tls))
+    if protocol == "tcp" and _has_smb_host_evidence(root):
+        port = root.find("./host/ports/port[@protocol='tcp'][@portid='445']")
+        if port is not None:
+            state, service = port.find("state"), port.find("service")
+            if (
+                state is not None and state.get("state") == "open"
+                and service is not None and service.get("method") == "table"
+                and service.get("name", "").lower() == "microsoft-ds"
+            ):
+                services.discard(DetectedService(445, "tcp", "unknown", service.get("tunnel") == "ssl"))
+                services.add(DetectedService(445, "tcp", "microsoft-ds", smb_host_evidence=True))
     return tuple(sorted(services, key=lambda service: (service.port, service.name, service.tls)))
+
+
+def _has_smb_host_evidence(root: ET.Element) -> bool:
+    for script in root.findall("./host/hostscript/script"):
+        if script.get("id") == "smb2-time":
+            if any(
+                re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", (elem.text or "").strip())
+                for elem in script.findall("./elem[@key='date']")
+            ):
+                return True
+        if script.get("id") == "smb2-security-mode":
+            for table in script.findall("./table"):
+                if not re.fullmatch(r"\d+:\d+:\d+", table.get("key", "")):
+                    continue
+                if any(
+                    (elem.text or "").strip().startswith("Message signing ")
+                    for elem in table.findall("./elem")
+                ):
+                    return True
+    return False
 
 
 def _read_observations(
@@ -422,6 +454,12 @@ def scan_target(
     tcp_services = _read_services(directory / "tcp-services.xml", "tcp") if tcp_open else ()
     if tcp_open and on_services is not None:
         observations, scripts = _read_observations(directory / "tcp-services.xml", "tcp")
+        inferred = {service.port for service in tcp_services if service.smb_host_evidence}
+        observations = tuple(
+            replace(item, service=replace(item.service, smb_host_evidence=True))
+            if item.service.port in inferred else item
+            for item in observations
+        )
         observed_ports = {item.service.port for item in observations}
         missing = tuple(port for port in tcp_open if port not in observed_ports)
         on_services(ServiceDetection("tcp", observations, scripts, missing))

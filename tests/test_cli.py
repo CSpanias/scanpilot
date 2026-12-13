@@ -20,6 +20,25 @@ from scanpilot.service_checks import ServiceCheck
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_smb_inference_is_labelled_in_version_table_and_check_results(self) -> None:
+        service = DetectedService(445, "tcp", "microsoft-ds", smb_host_evidence=True)
+        output = io.StringIO()
+        console = Console(file=output, width=200)
+        _print_services("host", ServiceDetection(
+            "tcp", (ServiceObservation(service, guessed=True),),
+        ), console)
+        self.assertIn("SMB host evidence; port unconfirmed", output.getvalue())
+        from scanpilot.cli import _print_checks
+        errors = io.StringIO()
+        check = ServiceCheck("MICROSOFT-DS 445/tcp", "Listing", "error", "access denied")
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("host", Path(temp_dir), (445,), (), (), (), (service,))
+            with patch("scanpilot.cli.run_service_checks", return_value=(check,)):
+                failures = _print_checks(result, 10, console, Console(file=errors, width=200), lambda *_: None)
+        self.assertEqual(failures, 1)
+        self.assertIn("SMB host-script evidence; port unconfirmed", errors.getvalue())
+        self.assertIn("access denied", errors.getvalue())
+
     def test_low_priority_windows_ports_are_hidden_with_evidence_note(self) -> None:
         output = io.StringIO()
         console = Console(file=output, width=150)

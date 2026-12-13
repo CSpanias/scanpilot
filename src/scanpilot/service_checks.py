@@ -352,6 +352,8 @@ def run_service_checks(
             record(_command_check(label, action, "dig", args, timeout))
         elif protocol == "tcp" and name in {"microsoft-ds", "netbios-ssn"}:
             action = "Listing SMB shares with an empty username and password"
+            if service.smb_host_evidence:
+                action += " (SMB host-script evidence; port unconfirmed)"
             on_start(label, action)
             record(_command_check(
                 label, action, "smbclient",

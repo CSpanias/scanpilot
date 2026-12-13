@@ -72,6 +72,15 @@ class ServiceCheckTests(unittest.TestCase):
             self.assertEqual(call.args[2], "smbclient")
             self.assertEqual(call.args[3], ["-L", "192.0.2.10", "-U", "%", "-N", "-p", str(port)])
 
+    def test_smb_host_evidence_triggers_port_445_check(self) -> None:
+        service = DetectedService(445, "tcp", "microsoft-ds", smb_host_evidence=True)
+        result = ScanResult("192.0.2.10", Path("test"), (445,), (), (), (), (service,))
+        with patch("scanpilot.service_checks._command_check") as run:
+            run.return_value = ServiceCheck("MICROSOFT-DS 445/tcp", "Listing", "error", "denied")
+            run_service_checks(result, 10, lambda *_: None, lambda _: None)
+        self.assertIn("port unconfirmed", run.call_args.args[1])
+        self.assertEqual(run.call_args.args[3], ["-L", "192.0.2.10", "-U", "%", "-N", "-p", "445"])
+
     def test_ftp_tries_alternate_anonymous_username_after_rejection(self) -> None:
         first, second = MagicMock(), MagicMock()
         first.login.side_effect = ftplib.error_perm("530 Login incorrect")

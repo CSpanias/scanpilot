@@ -139,6 +139,41 @@ class NmapXmlTests(unittest.TestCase):
         self.assertTrue(observations[1].guessed)
         self.assertEqual(host_scripts[0].name, "smb-os-discovery")
 
+    def test_smb_host_evidence_supports_table_guessed_open_445_only(self) -> None:
+        smb_time = '<script id="smb2-time"><elem key="date">2026-12-13T12:07:40</elem></script>'
+        smb_security = (
+            '<script id="smb2-security-mode"><table key="3:1:1">'
+            '<elem>Message signing enabled but not required</elem></table></script>'
+        )
+        cases = (
+            ("open", "microsoft-ds", "table", smb_time, True),
+            ("open", "microsoft-ds", "table", smb_security, True),
+            ("open", "microsoft-ds", "table", '<script id="smb2-time" output="ERROR"/>', False),
+            ("open", "microsoft-ds", "table", '<script id="smb2-time"><elem key="date">ERROR</elem></script>', False),
+            ("open", "microsoft-ds", "table", '<script id="smb2-security-mode" output="ERROR"/>', False),
+            ("open", "microsoft-ds", "table", "", False),
+            ("open", "http", "probed", smb_time, False),
+            ("closed", "microsoft-ds", "table", smb_time, False),
+        )
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            path = Path(temp_dir) / "services.xml"
+            for state, name, method, script, expected in cases:
+                with self.subTest(state=state, name=name, script=script):
+                    path.write_text(
+                        f'<nmaprun><host><ports><port protocol="tcp" portid="445">'
+                        f'<state state="{state}"/><service name="{name}" method="{method}"/>'
+                        f'</port></ports><hostscript>{script}</hostscript></host></nmaprun>',
+                        encoding="utf-8",
+                    )
+                    services = _read_services(path, "tcp")
+                    self.assertEqual(any(item.smb_host_evidence for item in services), expected)
+                    if expected:
+                        self.assertEqual(services[0].name, "microsoft-ds")
+                    elif state == "open" and method == "table":
+                        self.assertEqual(services[0].name, "unknown")
+                    elif state == "open":
+                        self.assertEqual(services[0].name, "http")
+
     def test_target_folder_name_is_safe(self) -> None:
         self.assertEqual(target_directory_name("2001:db8::1"), "2001_db8__1")
 
@@ -148,6 +183,43 @@ class NmapXmlTests(unittest.TestCase):
 
 
 class ScanWorkflowTests(unittest.TestCase):
+    def test_smb_host_evidence_reaches_results_and_version_callback(self) -> None:
+        detections = []
+
+        def fake_nmap(command, **_kwargs):
+            output = Path(command[command.index("-oA") + 1])
+            if "-sn" in command:
+                xml = '<nmaprun><runstats><hosts up="0" down="1" total="1"/></runstats></nmaprun>'
+            else:
+                hostscript = (
+                    '<hostscript><script id="smb2-time">'
+                    '<elem key="date">2026-12-13T12:07:40</elem>'
+                    '</script></hostscript>' if "-sC" in command else ""
+                )
+                xml = (
+                    '<nmaprun><host><ports><port protocol="tcp" portid="445">'
+                    '<state state="open"/><service name="microsoft-ds" method="table"/>'
+                    f'</port></ports>{hostscript}</host></nmaprun>'
+                )
+            output.with_suffix(".xml").write_text(xml, encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.scanner.shutil.which", return_value="nmap"),
+                patch("scanpilot.scanner.subprocess.run", side_effect=fake_nmap),
+            ):
+                result = scan_target(
+                    target="192.0.2.10", directory=Path(temp_dir) / "target",
+                    timing=3, timeout=60, udp=False, udp_top_ports=100,
+                    on_services=detections.append,
+                )
+        self.assertEqual(result.services, (
+            DetectedService(445, "tcp", "microsoft-ds", smb_host_evidence=True),
+        ))
+        self.assertTrue(detections[0].services[0].service.smb_host_evidence)
+        self.assertEqual(detections[0].host_scripts[0].name, "smb2-time")
+
     def test_ports_are_reported_even_if_service_detection_fails(self) -> None:
         reports = []
 

@@ -172,6 +172,14 @@ def _compact_output(value: str, limit: int = 240) -> str:
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
+def _is_low_priority_table_port(service: DetectedService) -> bool:
+    if service.protocol != "tcp":
+        return False
+    if service.port in {135, 139, 47001}:
+        return True
+    return 49152 <= service.port <= 65535 and service.name in {"msrpc", "unknown"}
+
+
 def _print_ports(target: str, discovery: PortDiscovery, console: Console) -> None:
     protocol = discovery.protocol.upper()
     title = f"{protocol} Port Discovery" if discovery.ambiguous else f"{protocol} Open Ports"
@@ -189,15 +197,26 @@ def _print_ports(target: str, discovery: PortDiscovery, console: Console) -> Non
     table.add_column("Port", style="cyan")
     table.add_column("State")
     table.add_column("Service")
+    hidden_count = 0
     for item in discovery.services:
         service = item.service
+        if _is_low_priority_table_port(service):
+            hidden_count += 1
+            continue
         table.add_row(
             f"{service.port}/{service.protocol}", Text("open", style="green"),
             Text(_compact_output(service.name)),
         )
     for port in discovery.ambiguous:
         table.add_row(f"{port}/udp", Text("open|filtered (ambiguous)", style="yellow"), "-")
-    console.print(Group(heading, description, table))
+    parts = [heading, description, table]
+    if hidden_count:
+        parts.append(Text(
+            f"Not all ports are shown ({hidden_count} low-priority ports omitted); "
+            "see tcp-ports.nmap for full details.",
+            style="dim",
+        ))
+    console.print(Group(*parts))
 
 
 def _print_services(target: str, detection: ServiceDetection, console: Console) -> None:
@@ -207,8 +226,12 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
     table.add_column("Port", style="cyan")
     table.add_column("Service / Script")
     table.add_column("Version / Output", max_width=100, overflow="fold")
+    hidden_count = 0
     for item in detection.services:
         service = item.service
+        if _is_low_priority_table_port(service):
+            hidden_count += 1
+            continue
         name = _compact_output(service.name)
         if service.tls:
             name += " (TLS)"
@@ -235,11 +258,21 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
             "Host", Text(f"Script: {_compact_output(script.name)}"),
             Text(_compact_output(script.output) or "(no output)"),
         )
-    note = Text(
-        f"Script output may be abbreviated; full output: {detection.protocol}-services.nmap / .xml",
-        style="dim",
-    )
-    console.print(Group(heading, table, note))
+    notes = [
+        Text(
+            f"Script output may be abbreviated; full output: "
+            f"{detection.protocol}-services.nmap / .xml",
+            style="dim",
+        )
+    ]
+    if hidden_count:
+        notes.append(Text(
+            f"Not all ports are shown ({hidden_count} low-priority ports omitted); "
+            f"see {detection.protocol}-ports.nmap and "
+            f"{detection.protocol}-services.nmap for full details.",
+            style="dim",
+        ))
+    console.print(Group(heading, table, *notes))
 
 
 def _print_result(result: ScanResult, console: Console) -> None:

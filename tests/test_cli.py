@@ -20,6 +20,28 @@ from scanpilot.service_checks import ServiceCheck
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_low_priority_windows_ports_are_hidden_with_evidence_note(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, width=150)
+        services = (
+            ServiceObservation(DetectedService(22, "tcp", "ssh"), "OpenSSH"),
+            ServiceObservation(DetectedService(135, "tcp", "msrpc"), "Windows RPC"),
+            ServiceObservation(DetectedService(139, "tcp", "netbios-ssn"), "Samba"),
+            ServiceObservation(DetectedService(47001, "tcp", "http"), "HTTPAPI"),
+            ServiceObservation(DetectedService(49664, "tcp", "msrpc"), "Windows RPC"),
+        )
+        _print_ports("host", PortDiscovery("tcp", services), console)
+        _print_services("host", ServiceDetection("tcp", services), console)
+        text = output.getvalue()
+        self.assertIn("22/tcp", text)
+        self.assertNotIn("135/tcp", text)
+        self.assertNotIn("139/tcp", text)
+        self.assertNotIn("47001/tcp", text)
+        self.assertNotIn("49664/tcp", text)
+        self.assertIn("4 low-priority ports omitted", text)
+        self.assertIn("tcp-ports.nmap", text)
+        self.assertIn("tcp-services.nmap", text)
+
     def test_version_table_hides_ssh_host_keys_but_keeps_other_script_results(self) -> None:
         output = io.StringIO()
         detection = ServiceDetection("tcp", (ServiceObservation(

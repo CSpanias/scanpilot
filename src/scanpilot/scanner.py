@@ -3,6 +3,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -334,13 +335,49 @@ def _run_nmap(
     log_path: Path,
     phase: str,
     on_phase: Callable[[str], None] | None,
+    on_progress: Callable[[str, float], None] | None = None,
 ) -> None:
     if on_phase is not None:
         on_phase(phase)
-    command = [nmap, *_ipv6_args(target), *args, "-oA", str(output_base), target]
+    stats_args = ["--stats-every", "2s"] if on_progress is not None else []
+    command = [nmap, *_ipv6_args(target), *args, *stats_args, "-oA", str(output_base), target]
     with log_path.open("a", encoding="utf-8") as log:
         log.write(f"\n### {phase}\n$ {shlex.join(command)}\n")
         log.flush()
+        stop = threading.Event()
+        monitor_errors: list[OSError] = []
+        monitor: threading.Thread | None = None
+        if on_progress is not None:
+            offset = log.tell()
+
+            def follow_progress() -> None:
+                try:
+                    with log_path.open("r", encoding="utf-8", errors="replace", newline="") as stream:
+                        stream.seek(offset)
+                        pending = ""
+                        while True:
+                            pending += stream.read()
+                            lines = re.split(r"[\r\n]", pending)
+                            pending = lines.pop()
+                            if stop.is_set():
+                                lines.append(pending)
+                            for line in lines:
+                                match = re.match(
+                                    r"^\s*(.+?) Timing: About\s+(\d+(?:\.\d+)?)% done(?:;|$)",
+                                    line,
+                                )
+                                if match:
+                                    percent = float(match.group(2))
+                                    if 0 <= percent <= 100:
+                                        on_progress(match.group(1).strip(), percent)
+                            if stop.is_set():
+                                break
+                            stop.wait(0.25)
+                except OSError as exc:
+                    monitor_errors.append(exc)
+
+            monitor = threading.Thread(target=follow_progress)
+            monitor.start()
         try:
             completed = subprocess.run(
                 command,
@@ -356,6 +393,16 @@ def _run_nmap(
             ) from exc
         except OSError as exc:
             raise ScanError(f"Unable to run Nmap for {phase}: {exc}") from exc
+        finally:
+            try:
+                log.flush()
+            finally:
+                stop.set()
+                if monitor is not None:
+                    monitor.join()
+
+        if monitor_errors:
+            raise ScanError(f"Cannot read Nmap progress from {log_path}: {monitor_errors[0]}")
 
         if completed.returncode != 0:
             raise ScanError(
@@ -374,6 +421,7 @@ def _service_scan(
     timeout: int,
     log_path: Path,
     on_phase: Callable[[str], None] | None,
+    on_progress: Callable[[str, float], None] | None,
 ) -> None:
     if not ports:
         return
@@ -399,6 +447,7 @@ def _service_scan(
         log_path=log_path,
         phase=f"{protocol.upper()} service detection",
         on_phase=on_phase,
+        on_progress=on_progress,
     )
 
 
@@ -412,6 +461,7 @@ def scan_target(
     udp_top_ports: int,
     nmap: str = "nmap",
     on_phase: Callable[[str], None] | None = None,
+    on_progress: Callable[[str, float], None] | None = None,
     on_discovery: Callable[[HostDiscovery], None] | None = None,
     on_ports: Callable[[PortDiscovery], None] | None = None,
     on_services: Callable[[ServiceDetection], None] | None = None,
@@ -432,6 +482,7 @@ def scan_target(
             log_path=log_path,
             phase="host discovery",
             on_phase=on_phase,
+            on_progress=on_progress,
         )
         discovery = _read_host_discovery(directory / "host-discovery.xml")
     except ScanError as exc:
@@ -460,6 +511,7 @@ def scan_target(
         log_path=log_path,
         phase="full TCP port scan",
         on_phase=on_phase,
+        on_progress=on_progress,
     )
     tcp_open, _ = _read_ports(directory / "tcp-ports.xml", "tcp")
     if on_ports is not None:
@@ -479,6 +531,7 @@ def scan_target(
         timeout=timeout,
         log_path=log_path,
         on_phase=on_phase,
+        on_progress=on_progress,
     )
     tcp_services = _read_services(directory / "tcp-services.xml", "tcp") if tcp_open else ()
     if tcp_open and on_services is not None:
@@ -520,6 +573,7 @@ def scan_target(
             log_path=log_path,
             phase=f"top {udp_top_ports} UDP port scan",
             on_phase=on_phase,
+            on_progress=on_progress,
         )
         udp_open, udp_ambiguous = _read_ports(directory / "udp-ports.xml", "udp")
         if on_ports is not None:
@@ -535,6 +589,7 @@ def scan_target(
             timeout=timeout,
             log_path=log_path,
             on_phase=on_phase,
+            on_progress=on_progress,
         )
         if udp_open:
             udp_services = _read_services(directory / "udp-services.xml", "udp")

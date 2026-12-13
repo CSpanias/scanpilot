@@ -2,6 +2,7 @@ import contextlib
 import datetime as dt
 import io
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -20,6 +21,64 @@ from scanpilot.service_checks import ServiceCheck
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_interactive_progress_shows_nmap_phase_and_real_percentage(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=True, width=160)
+
+        def fake_scan(*, target, directory, on_phase, on_progress, **kwargs):
+            directory.mkdir(parents=True)
+            on_phase("full TCP port scan")
+            on_progress("Connect Scan", 37.5)
+            on_phase("TCP service detection")
+            return ScanResult(target, directory, (), (), ())
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                patch("scanpilot.cli._prompt_ffuf", return_value=0),
+                patch("scanpilot.cli._prompt_ftp_downloads", return_value=0),
+            ):
+                code = main(["192.0.2.10", "--output-dir", temp_dir])
+        text = output.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("192.0.2.10: Full TCP port scan (Connect Scan)", text)
+        self.assertIn("37.50%", text)
+        self.assertIn("waiting for Nmap", text)
+        self.assertNotIn("Targets processed", text)
+
+    def test_interactive_progress_tracks_concurrent_targets_separately(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=True, width=160)
+        barrier = threading.Barrier(2)
+
+        def fake_scan(*, target, directory, on_phase, on_progress, **kwargs):
+            directory.mkdir(parents=True)
+            on_phase("full TCP port scan")
+            barrier.wait(timeout=5)
+            on_progress("Connect Scan", 25 if target.endswith(".10") else 75)
+            return ScanResult(target, directory, (), (), ())
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            target_file = Path(temp_dir) / "targets.txt"
+            target_file.write_text("192.0.2.10\n192.0.2.11\n", encoding="utf-8")
+            with (
+                patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                patch("scanpilot.cli._prompt_ffuf", return_value=0),
+                patch("scanpilot.cli._prompt_ftp_downloads", return_value=0),
+            ):
+                code = main(["-iL", str(target_file), "--jobs", "2", "--output-dir", temp_dir])
+        text = output.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("Targets processed", text)
+        self.assertIn("192.0.2.10: Full TCP port scan (Connect Scan)", text)
+        self.assertIn("192.0.2.11: Full TCP port scan (Connect Scan)", text)
+        self.assertIn("25.00%", text)
+        self.assertIn("75.00%", text)
+
     def test_smb_inference_is_labelled_in_version_table_and_check_results(self) -> None:
         service = DetectedService(445, "tcp", "microsoft-ds", smb_host_evidence=True)
         output = io.StringIO()
@@ -501,7 +560,7 @@ class ConsoleOutputTests(unittest.TestCase):
                 code = main(["192.0.2.10", "--output-dir", temp_dir])
 
         self.assertEqual(code, 0)
-        self.assertIn("Targets", stdout.getvalue())
+        self.assertIn("waiting for Nmap", stdout.getvalue())
         self.assertIn("192.0.2.10: Full TCP port scan", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 

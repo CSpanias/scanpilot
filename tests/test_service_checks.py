@@ -465,6 +465,112 @@ class ServiceCheckTests(unittest.TestCase):
         self.assertIn("unmount failed, mount remains at", check.summary)
         self.assertIn("busy", check.details)
 
+    def test_nfs_retains_read_write_mount_and_reports_manual_unmount(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            directory = Path(temp) / "nfs-share"
+            mountpoint = directory / "mount"
+            mountpoint.mkdir(parents=True)
+            with (
+                patch("scanpilot.service_checks.sys.platform", "linux"),
+                patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+                patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+                patch("scanpilot.service_checks._nfs_command", side_effect=[
+                    subprocess.CompletedProcess([], 0, "", ""),
+                    subprocess.CompletedProcess([], 0, "file.txt\n", ""),
+                ]) as run,
+                patch("scanpilot.service_checks._nfs_is_mounted", return_value=False),
+            ):
+                check = _nfs_mount_check("remote", "/share", 15, mountpoint)
+            self.assertTrue(mountpoint.exists())
+        self.assertEqual(check.status, "success")
+        self.assertIn("mounted at", check.summary)
+        self.assertIn("read-write requested; server permissions apply", check.summary)
+        self.assertIn("sudo umount --", check.summary)
+        self.assertIn("rw,nosuid,nodev,noexec,hard", run.call_args_list[0].args[0][4])
+        self.assertEqual(run.call_count, 2)
+
+    def test_nfs_retained_mount_falls_back_to_read_only(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            mountpoint = Path(temp) / "nfs-share" / "mount"
+            mountpoint.mkdir(parents=True)
+            with (
+                patch("scanpilot.service_checks.sys.platform", "linux"),
+                patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+                patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+                patch("scanpilot.service_checks._nfs_command", side_effect=[
+                    *[subprocess.CompletedProcess([], 1, "", "read-only") for _ in range(5)],
+                    subprocess.CompletedProcess([], 0, "", ""),
+                    subprocess.CompletedProcess([], 0, "", ""),
+                ]) as run,
+                patch("scanpilot.service_checks._nfs_is_mounted", return_value=False),
+            ):
+                check = _nfs_mount_check("remote", "/share", 15, mountpoint)
+            self.assertTrue(mountpoint.exists())
+        self.assertEqual(check.status, "success")
+        self.assertIn("(read-only)", check.summary)
+        self.assertIn("ro,nosuid,nodev,noexec", run.call_args_list[5].args[0][4])
+        self.assertEqual(run.call_count, 7)
+
+    def test_retained_mount_does_not_change_remote_ownership_for_owner_retry(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            directory = Path(temp) / "nfs-share"
+            mountpoint = directory / "mount"
+            mountpoint.mkdir(parents=True)
+            directory.chmod(0o700)
+            with (
+                patch("scanpilot.service_checks.sys.platform", "linux"),
+                patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+                patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+                patch("scanpilot.service_checks.os.chown", create=True) as chown,
+                patch("scanpilot.service_checks._nfs_command", side_effect=[
+                    subprocess.CompletedProcess([], 0, "", ""),
+                    subprocess.CompletedProcess([], 1, "", "denied"),
+                    subprocess.CompletedProcess([], 0, "1003 1003\n", ""),
+                    subprocess.CompletedProcess([], 0, "file.txt\n", ""),
+                ]) as run,
+                patch("scanpilot.service_checks._nfs_is_mounted", return_value=False),
+            ):
+                check = _nfs_mount_check("remote", "/share", 15, mountpoint)
+            chown.assert_not_called()
+            self.assertTrue(mountpoint.exists())
+        self.assertEqual(check.status, "success")
+        self.assertEqual(run.call_args_list[-1].kwargs, {"uid": 1003, "gid": 1003})
+        self.assertIn("UID 1003", check.summary)
+
+    def test_nfs_never_unmounts_an_existing_mountpoint(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            mountpoint = Path(temp) / "nfs-share" / "mount"
+            mountpoint.mkdir(parents=True)
+            with (
+                patch("scanpilot.service_checks.sys.platform", "linux"),
+                patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+                patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+                patch("scanpilot.service_checks._nfs_command") as run,
+                patch("scanpilot.service_checks._nfs_is_mounted", return_value=True),
+            ):
+                check = _nfs_mount_check("remote", "/share", 15, mountpoint)
+            self.assertTrue(mountpoint.exists())
+        self.assertEqual(check.status, "error")
+        self.assertIn("not an unused directory", check.summary)
+        run.assert_not_called()
+
+    def test_nfs_never_mounts_over_existing_files(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            mountpoint = Path(temp) / "nfs-share" / "mount"
+            mountpoint.mkdir(parents=True)
+            (mountpoint / "existing.txt").write_text("keep", encoding="utf-8")
+            with (
+                patch("scanpilot.service_checks.sys.platform", "linux"),
+                patch("scanpilot.service_checks.os.geteuid", return_value=0, create=True),
+                patch("scanpilot.service_checks.shutil.which", side_effect=lambda name: name),
+                patch("scanpilot.service_checks._nfs_command") as run,
+                patch("scanpilot.service_checks._nfs_is_mounted", return_value=False),
+            ):
+                check = _nfs_mount_check("remote", "/share", 15, mountpoint)
+            self.assertEqual((mountpoint / "existing.txt").read_text(encoding="utf-8"), "keep")
+        self.assertEqual(check.status, "error")
+        run.assert_not_called()
+
     def test_nfs_timeout_checks_for_and_cleans_up_an_active_mount(self) -> None:
         with (
             tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
@@ -549,6 +655,7 @@ class ServiceCheckTests(unittest.TestCase):
             "status": "success", "details": "mount evidence", "summary": "/share: empty",
         }
         with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
             patch("scanpilot.cli.sys.platform", "linux"),
             patch("scanpilot.cli.os.geteuid", return_value=1000, create=True),
             patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
@@ -559,18 +666,80 @@ class ServiceCheckTests(unittest.TestCase):
                 subprocess.CompletedProcess([], 0, json.dumps(data), ""),
             ]) as run,
         ):
-            check = _nfs_inspector(console, pause, resume)("192.0.2.10", "/share", 15)
+            check = _nfs_inspector(console, pause, resume, Path(temp))("192.0.2.10", "/share", 15)
         self.assertEqual(check.status, "success")
         self.assertEqual(check.details, "mount evidence")
         self.assertEqual(run.call_args_list[0].args[0], ["/usr/bin/sudo", "-v"])
         self.assertEqual(run.call_args_list[1].args[0][:4], ["/usr/bin/sudo", "-n", "--", sys.executable])
-        self.assertEqual(run.call_args_list[1].args[0][-3:], ["192.0.2.10", "/share", "15"])
+        self.assertEqual(run.call_args_list[1].args[0][-4:-1], ["192.0.2.10", "/share", "15"])
+        self.assertIn("nfs-share-", run.call_args_list[1].args[0][-1])
         pause.assert_called_once()
         resume.assert_called_once()
+
+    def test_root_is_asked_before_retaining_a_mount(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True)
+
+        def fake_mount(target, export, timeout, mountpoint):
+            return ServiceCheck(
+                "NFS mount", f"Inspecting {export}", "success", "mounted",
+                f"{export}: mounted at {mountpoint}", mountpoint=str(mountpoint),
+            )
+
+        with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
+            patch("scanpilot.cli.sys.platform", "linux"),
+            patch("scanpilot.cli.os.geteuid", return_value=0, create=True),
+            patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+            patch.object(console, "input", return_value="y") as prompt,
+            patch("scanpilot.cli._nfs_mount_check", side_effect=fake_mount) as mount,
+        ):
+            check = _nfs_inspector(console, lambda: None, lambda: None, Path(temp))(
+                "remote", "/site_backups", 15
+            )
+            mountpoint = mount.call_args.args[3]
+            self.assertEqual(mountpoint.parent.parent, Path(temp).resolve())
+            self.assertTrue(mountpoint.is_dir())
+        self.assertEqual(check.status, "success")
+        self.assertIn("mounted at", check.summary)
+        self.assertIn("read-write", str(prompt.call_args.args[0]))
+
+    def test_sudo_retained_mount_is_left_under_evidence_directory(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True)
+
+        def fake_sudo(command, **kwargs):
+            if command[-1] == "-v":
+                return subprocess.CompletedProcess(command, 0)
+            mountpoint = command[-1]
+            data = {
+                "service": "NFS mount", "action": "Inspecting /share",
+                "status": "success", "details": "mount evidence",
+                "summary": f"/share: mounted at {mountpoint}; unmount: sudo umount -- {mountpoint}",
+                "mountpoint": mountpoint,
+            }
+            return subprocess.CompletedProcess(command, 0, json.dumps(data), "")
+
+        with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
+            patch("scanpilot.cli.sys.platform", "linux"),
+            patch("scanpilot.cli.os.geteuid", return_value=1000, create=True),
+            patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+            patch("scanpilot.cli.shutil.which", return_value="/usr/bin/sudo"),
+            patch.object(console, "input", return_value="yes"),
+            patch("scanpilot.cli.subprocess.run", side_effect=fake_sudo) as run,
+        ):
+            check = _nfs_inspector(console, lambda: None, lambda: None, Path(temp))(
+                "remote", "/share", 15
+            )
+            mountpoint = Path(run.call_args.args[0][-1])
+            self.assertEqual(mountpoint.parent.parent, Path(temp).resolve())
+            self.assertTrue(mountpoint.is_dir())
+            self.assertIn(str(mountpoint), check.summary)
+        self.assertEqual(check.status, "success")
 
     def test_nfs_sudo_declined_and_authentication_failed(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True)
         with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
             patch("scanpilot.cli.sys.platform", "linux"),
             patch("scanpilot.cli.os.geteuid", return_value=1000, create=True),
             patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
@@ -578,7 +747,7 @@ class ServiceCheckTests(unittest.TestCase):
             patch.object(console, "input", side_effect=["n", "y"]),
             patch("scanpilot.cli.subprocess.run", return_value=subprocess.CompletedProcess([], 1)) as run,
         ):
-            inspect = _nfs_inspector(console, lambda: None, lambda: None)
+            inspect = _nfs_inspector(console, lambda: None, lambda: None, Path(temp))
             declined = inspect("192.0.2.10", "/one", 15)
             also_declined = inspect("192.0.2.10", "/two", 15)
             failed = inspect("192.0.2.11", "/share", 15)
@@ -590,12 +759,13 @@ class ServiceCheckTests(unittest.TestCase):
 
     def test_nfs_sudo_is_not_attempted_without_terminal(self) -> None:
         with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
             patch("scanpilot.cli.sys.platform", "linux"),
             patch("scanpilot.cli.os.geteuid", return_value=1000, create=True),
             patch("scanpilot.cli.sys.stdin.isatty", return_value=False),
             patch("scanpilot.cli.subprocess.run") as run,
         ):
-            check = _nfs_inspector(Console(file=io.StringIO()), lambda: None, lambda: None)(
+            check = _nfs_inspector(Console(file=io.StringIO()), lambda: None, lambda: None, Path(temp))(
                 "192.0.2.10", "/share", 15
             )
         self.assertEqual(check.status, "error")

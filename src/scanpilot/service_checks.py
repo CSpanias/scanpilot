@@ -2,6 +2,7 @@ import ftplib
 import os
 import re
 import signal
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ class ServiceCheck:
     details: str
     summary: str | None = None
     username: str | None = None
+    mountpoint: str | None = None
 
 
 def _nfs_exports(output: str) -> list[tuple[str, str]] | None:
@@ -83,10 +85,13 @@ def _nfs_is_mounted(directory: Path) -> bool:
         return any(len(fields := line.split()) > 4 and fields[4] == escaped for line in mountinfo)
 
 
-def _nfs_mount_check(target: str, export: str, timeout: int) -> ServiceCheck:
+def _nfs_mount_check(
+    target: str, export: str, timeout: int, mountpoint: Path | None = None,
+) -> ServiceCheck:
     label, action = "NFS mount", f"Inspecting {export}"
+    retain = mountpoint is not None
     if sys.platform != "linux" or os.geteuid() != 0:
-        message = f"{export}: read-only mount requires Linux and root privileges"
+        message = f"{export}: NFS mount requires Linux and root privileges"
         return ServiceCheck(label, action, "error", message, message)
     missing = [program for program in ("mount", "umount", "ls", "stat") if not shutil.which(program)]
     if missing:
@@ -96,36 +101,52 @@ def _nfs_mount_check(target: str, export: str, timeout: int) -> ServiceCheck:
     evidence: list[str] = []
     summary = f"{export}: mount failed"
     status: Literal["success", "negative", "skipped", "error"] = "error"
-    directory: Path | None = None
-    mountpoint: Path | None = None
+    directory: Path | None = mountpoint.parent if mountpoint is not None else None
+    retained_mountpoint: str | None = None
+    mounted = False
+    may_cleanup = not retain
     try:
-        directory = Path(tempfile.mkdtemp(prefix="scanpilot-nfs-"))
-        mountpoint = directory / "mount"
-        mountpoint.mkdir()
+        if mountpoint is None:
+            directory = Path(tempfile.mkdtemp(prefix="scanpilot-nfs-"))
+            mountpoint = directory / "mount"
+            mountpoint.mkdir()
+        elif (
+            not mountpoint.is_dir() or mountpoint.is_symlink()
+            or _nfs_is_mounted(mountpoint) or any(mountpoint.iterdir())
+        ):
+            raise ValueError(f"mount point is not an unused directory: {mountpoint}")
+        may_cleanup = True
         source = f"[{target}]:{export}" if ":" in target else f"{target}:{export}"
-        options = "ro,nosuid,nodev,noexec,soft,timeo=10,retrans=2,retry=0"
-        mounted = False
         mounted_version = "default"
-        for version in (None, "4.2", "4.1", "4.0", "3"):
-            option = options + (f",vers={version}" if version else "")
-            command = ["mount", "-t", "nfs", "-o", option, "--", source, str(mountpoint)]
-            try:
-                result = _nfs_command(command, timeout)
-                evidence.append(
-                    f"Mount {version or 'default'}: exit {result.returncode}\n"
-                    f"{result.stdout}{result.stderr}".rstrip()
-                )
-            except subprocess.TimeoutExpired:
-                evidence.append(f"Mount {version or 'default'} timed out after {timeout} seconds.")
-                summary = f"{export}: mount timed out; see evidence"
-                break
-            if result.returncode == 0:
-                mounted = True
-                mounted_version = version or "default"
-                break
-            summary = f"{export}: mount failed; see evidence"
-            if _nfs_is_mounted(mountpoint):
-                evidence.append("Mount command failed but the mount point is active.")
+        mounted_mode = "ro"
+        stop_mounting = False
+        for mode in (("rw", "ro") if retain else ("ro",)):
+            options = f"{mode},nosuid,nodev,noexec,{'hard' if mode == 'rw' else 'soft'},timeo=10,retrans=2,retry=0"
+            for version in (None, "4.2", "4.1", "4.0", "3"):
+                option = options + (f",vers={version}" if version else "")
+                command = ["mount", "-t", "nfs", "-o", option, "--", source, str(mountpoint)]
+                try:
+                    result = _nfs_command(command, timeout)
+                    evidence.append(
+                        f"Mount {mode} {version or 'default'}: exit {result.returncode}\n"
+                        f"{result.stdout}{result.stderr}".rstrip()
+                    )
+                except subprocess.TimeoutExpired:
+                    evidence.append(f"Mount {mode} {version or 'default'} timed out after {timeout} seconds.")
+                    summary = f"{export}: mount timed out; see evidence"
+                    stop_mounting = True
+                    break
+                if result.returncode == 0:
+                    mounted = True
+                    mounted_version = version or "default"
+                    mounted_mode = mode
+                    break
+                summary = f"{export}: mount failed; see evidence"
+                if _nfs_is_mounted(mountpoint):
+                    evidence.append("Mount command failed but the mount point is active.")
+                    stop_mounting = True
+                    break
+            if mounted or stop_mounting:
                 break
         if mounted:
             listing = _nfs_command(["ls", "-1Ab", "--", str(mountpoint)], timeout)
@@ -139,12 +160,22 @@ def _nfs_mount_check(target: str, export: str, timeout: int) -> ServiceCheck:
                     uid, gid = (int(value) for value in match.groups())
                     if uid >= 2**32 - 1 or gid >= 2**32 - 1:
                         raise ValueError(f"invalid numeric owner UID {uid}, GID {gid}")
-                    os.chown(directory, uid, gid)
-                    directory.chmod(0o500)
                     identity = f"UID {uid}, GID {gid}"
-                    listing = _nfs_command(
-                        ["ls", "-1Ab", "--", str(mountpoint)], timeout, uid=uid, gid=gid
-                    )
+                    if retain:
+                        original_mode = directory.stat().st_mode & 0o777
+                        directory.chmod(0o711)
+                        try:
+                            listing = _nfs_command(
+                                ["ls", "-1Ab", "--", str(mountpoint)], timeout, uid=uid, gid=gid
+                            )
+                        finally:
+                            directory.chmod(original_mode)
+                    else:
+                        os.chown(directory, uid, gid)
+                        directory.chmod(0o500)
+                        listing = _nfs_command(
+                            ["ls", "-1Ab", "--", str(mountpoint)], timeout, uid=uid, gid=gid
+                        )
                     evidence.append(
                         f"Listing as {identity}: exit {listing.returncode}\n"
                         f"{listing.stdout}{listing.stderr}".rstrip()
@@ -162,9 +193,13 @@ def _nfs_mount_check(target: str, export: str, timeout: int) -> ServiceCheck:
         evidence.append(f"NFS inspection failed: {exc}")
         summary = f"{export}: inspection failed: {exc}"
     finally:
-        if directory is not None:
+        if directory is not None and may_cleanup:
             try:
-                if mountpoint is not None and _nfs_is_mounted(mountpoint):
+                if retain and mounted and mountpoint is not None:
+                    mode = "read-write requested; server permissions apply" if mounted_mode == "rw" else "read-only"
+                    retained_mountpoint = str(mountpoint)
+                    summary += f"; mounted at {mountpoint} ({mode}); unmount: sudo umount -- {shlex.quote(str(mountpoint))}"
+                elif mountpoint is not None and _nfs_is_mounted(mountpoint):
                     try:
                         unmount = _nfs_command(["umount", "--", str(mountpoint)], timeout)
                         evidence.append(
@@ -175,8 +210,9 @@ def _nfs_mount_check(target: str, export: str, timeout: int) -> ServiceCheck:
                     if _nfs_is_mounted(mountpoint):
                         status = "error"
                         summary += f"; unmount failed, mount remains at {mountpoint}"
+                        retained_mountpoint = str(mountpoint)
                         mountpoint = None
-                if mountpoint is not None:
+                if mountpoint is not None and not (retain and mounted):
                     directory.chmod(0o700)
                     if mountpoint.exists():
                         mountpoint.rmdir()
@@ -186,7 +222,7 @@ def _nfs_mount_check(target: str, export: str, timeout: int) -> ServiceCheck:
                 summary += f"; cleanup failed for {directory}: {exc}"
                 evidence.append(f"Cleanup failed: {exc}")
     evidence.append(f"Result: {summary}")
-    return ServiceCheck(label, action, status, "\n".join(evidence), summary)
+    return ServiceCheck(label, action, status, "\n".join(evidence), summary, mountpoint=retained_mountpoint)
 
 
 def _ftp_check(target: str, service: DetectedService, timeout: int) -> ServiceCheck:

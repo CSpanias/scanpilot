@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from textwrap import dedent
 from typing import Callable, Literal
@@ -15,7 +16,6 @@ from typing import Callable, Literal
 from rich.console import Console, Group
 from rich.progress import (
     BarColumn,
-    MofNCompleteColumn,
     Progress,
     SpinnerColumn,
     TextColumn,
@@ -144,6 +144,7 @@ def _scan_one(
     args: argparse.Namespace,
     run_directory: Path,
     on_phase: Callable[[str], None],
+    on_progress: Callable[[str, float], None] | None,
     on_discovery: Callable[[HostDiscovery], None],
     on_ports: Callable[[PortDiscovery], None],
     on_services: Callable[[ServiceDetection], None],
@@ -157,6 +158,7 @@ def _scan_one(
         udp_top_ports=args.udp_top_ports,
         nmap=args.nmap,
         on_phase=on_phase,
+        on_progress=on_progress,
         on_discovery=on_discovery,
         on_ports=on_ports,
         on_services=on_services,
@@ -479,18 +481,22 @@ def _nfs_inspector(
     console: Console,
     pause: Callable[[], None],
     resume: Callable[[], None],
+    evidence_directory: Path,
 ) -> Callable[[str, str, int], ServiceCheck]:
     permissions: dict[str, bool] = {}
 
     def inspect(target: str, export: str, timeout: int) -> ServiceCheck:
-        if sys.platform != "linux" or os.geteuid() == 0:
+        if sys.platform != "linux":
             return _nfs_mount_check(target, export, timeout)
+        root = os.geteuid() == 0
         label, action = "NFS mount", f"Inspecting {export}"
         if not sys.stdin.isatty() or not console.is_terminal:
+            if root:
+                return _nfs_mount_check(target, export, timeout)
             message = f"{export}: sudo requires an interactive terminal; run as root to inspect"
             return ServiceCheck(label, action, "error", message, message)
-        sudo = shutil.which("sudo")
-        if sudo is None:
+        sudo = shutil.which("sudo") if not root else None
+        if not root and sudo is None:
             message = f"{export}: sudo not found; run as root to inspect"
             return ServiceCheck(label, action, "error", message, message)
         if target not in permissions:
@@ -499,7 +505,8 @@ def _nfs_inspector(
                 while True:
                     try:
                         answer = console.input(Text(
-                            f"Use sudo to inspect NFS exports read-only on {target}? [y/N]: "
+                            f"{'Use sudo to mount' if not root else 'Mount'} and retain NFS exports on "
+                            f"{target} (try read-write, then read-only)? [y/N]: "
                         )).strip().lower()
                     except EOFError:
                         message = f"{export}: input ended; sudo inspection skipped"
@@ -507,7 +514,7 @@ def _nfs_inspector(
                     if answer in {"", "n", "no", "y", "yes"}:
                         break
                     console.print(Text("Please enter y or n.", style="yellow"))
-                if answer in {"y", "yes"}:
+                if answer in {"y", "yes"} and sudo is not None:
                     try:
                         authenticated = subprocess.run([sudo, "-v"], check=False)
                     except OSError as exc:
@@ -520,26 +527,63 @@ def _nfs_inspector(
             finally:
                 resume()
         if not permissions[target]:
-            message = f"{export}: sudo inspection declined"
+            message = f"{export}: NFS mount declined"
             return ServiceCheck(label, action, "skipped", message, message)
+
+        directory: Path | None = None
+        try:
+            prefix = re.sub(r"[^A-Za-z0-9._-]", "_", export.strip("/"))[:40] or "root"
+            directory = Path(tempfile.mkdtemp(prefix=f"nfs-{prefix}-", dir=evidence_directory))
+            directory = directory.resolve()
+            mountpoint = directory / "mount"
+            mountpoint.mkdir()
+        except OSError as exc:
+            message = f"{export}: cannot create mount point in {evidence_directory}: {exc}"
+            if directory is not None:
+                try:
+                    directory.rmdir()
+                except OSError as cleanup_error:
+                    message += f"; cleanup failed for {directory}: {cleanup_error}"
+            return ServiceCheck(label, action, "error", message, message)
+
+        def finish(check: ServiceCheck) -> ServiceCheck:
+            if check.mountpoint == str(mountpoint):
+                return check
+            try:
+                if mountpoint.exists():
+                    mountpoint.rmdir()
+                if directory.exists():
+                    directory.rmdir()
+            except OSError as exc:
+                message = (
+                    f"{check.summary or check.details}; mount point may remain at {mountpoint}: {exc}. "
+                    "Check it before removing or unmounting."
+                )
+                return ServiceCheck(label, action, "error", f"{check.details}\n{message}", message)
+            return check
+
+        if root:
+            return finish(_nfs_mount_check(target, export, timeout, mountpoint))
 
         script = (
             "import dataclasses, json, sys; "
+            "from pathlib import Path; "
             "from scanpilot.service_checks import _nfs_mount_check; "
-            "print(json.dumps(dataclasses.asdict(_nfs_mount_check(sys.argv[1], sys.argv[2], int(sys.argv[3])))))"
+            "print(json.dumps(dataclasses.asdict(_nfs_mount_check(sys.argv[1], sys.argv[2], "
+            "int(sys.argv[3]), Path(sys.argv[4])))))"
         )
         try:
             completed = subprocess.run(
-                [sudo, "-n", "--", sys.executable, "-c", script, target, export, str(timeout)],
+                [sudo, "-n", "--", sys.executable, "-c", script, target, export, str(timeout), str(mountpoint)],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
             )
         except OSError as exc:
             message = f"{export}: sudo inspection failed: {exc}"
-            return ServiceCheck(label, action, "error", message, message)
+            return finish(ServiceCheck(label, action, "error", message, message))
         if completed.returncode:
             detail = completed.stderr.strip() or f"exit {completed.returncode}"
             message = f"{export}: sudo inspection failed: {detail}"
-            return ServiceCheck(label, action, "error", message, message)
+            return finish(ServiceCheck(label, action, "error", message, message))
         try:
             data = json.loads(completed.stdout)
             if (
@@ -549,12 +593,16 @@ def _nfs_inspector(
                 or data.get("status") not in {"success", "negative", "skipped", "error"}
                 or not isinstance(data.get("details"), str)
                 or not isinstance(data.get("summary"), str)
+                or data.get("mountpoint") not in {None, str(mountpoint)}
             ):
                 raise ValueError("unexpected response")
-            return ServiceCheck(label, action, data["status"], data["details"], data["summary"])
+            return finish(ServiceCheck(
+                label, action, data["status"], data["details"], data["summary"],
+                mountpoint=data.get("mountpoint"),
+            ))
         except (ValueError, TypeError) as exc:
             message = f"{export}: invalid sudo inspection response: {exc}"
-            return ServiceCheck(label, action, "error", message, message)
+            return finish(ServiceCheck(label, action, "error", message, message))
 
     return inspect
 
@@ -752,20 +800,46 @@ def main(argv: list[str] | None = None) -> int:
         SpinnerColumn(),
         TextColumn("{task.description}", style="cyan", markup=False),
         BarColumn(),
-        MofNCompleteColumn(),
+        TextColumn("{task.fields[status]}", markup=False),
         TimeElapsedColumn(),
         console=console,
         transient=True,
         disable=not console.is_terminal,
     ) as progress, concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as executor:
-        task = progress.add_task("Targets", total=len(targets))
-        inspect_nfs = _nfs_inspector(console, progress.stop, progress.start)
+        total_task = (
+            progress.add_task("Targets processed", total=len(targets), status=f"0/{len(targets)}")
+            if len(targets) > 1 else None
+        )
+        target_tasks = {
+            target: progress.add_task(target, total=None, start=False, visible=False, status="")
+            for target in targets
+        }
+        phases: dict[str, str] = {}
+        processed_count = 0
 
         def announce(target: str, phase: str) -> None:
             label = phase[:1].upper() + phase[1:]
+            phases[target] = label
+            progress.reset(
+                target_tasks[target], total=None, visible=True,
+                description=f"{target}: {label}", status="waiting for Nmap",
+            )
             if phase in {"TCP service detection", "UDP service detection"}:
                 console.print()
             console.print(Text.assemble(("[*]", "cyan"), f" {target}: {label}"))
+
+        def scan_progress(target: str, stage: str, percent: float) -> None:
+            progress.update(
+                target_tasks[target], total=100, completed=percent,
+                description=f"{target}: {phases[target]} ({stage})",
+                status=f"{percent:.2f}%", refresh=True,
+            )
+
+        def check_progress(target: str, service: str, action: str) -> None:
+            progress.reset(
+                target_tasks[target], total=None, visible=True,
+                description=f"{target}: {service} - {action}", status="checking",
+            )
 
         def discovery_result(target: str, result: HostDiscovery) -> None:
             if result.error:
@@ -797,6 +871,8 @@ def main(argv: list[str] | None = None) -> int:
                 args,
                 run_directory,
                 lambda phase, target=target: announce(target, phase),
+                (lambda stage, percent, target=target: scan_progress(target, stage, percent))
+                if console.is_terminal else None,
                 lambda result, target=target: discovery_result(target, result),
                 lambda result, target=target: _print_ports(target, result, console),
                 lambda result, target=target: _print_services(target, result, console),
@@ -808,22 +884,29 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 result = future.result()
                 completed_results.append(result)
+                progress.reset(
+                    target_tasks[target], total=None, visible=True,
+                    description=f"{target}: Preparing additional service checks", status="checking",
+                )
                 _print_result(result, console)
                 _print_section(console, f"{target} | Additional Service Checks")
+                inspect_nfs = _nfs_inspector(console, progress.stop, progress.start, result.directory)
                 check_failures += _print_checks(
                     result, args.timeout, console, errors,
-                    lambda service, action: progress.update(task, description=f"{target}: {action}"),
+                    lambda service, action: check_progress(target, service, action),
                     inspect_nfs,
                     progress.stop,
                     pending_ftp,
                 )
-                progress.update(task, description="Targets")
                 progress.start()
             except ScanError as exc:
                 failures += 1
                 errors.print(Text.assemble(("[-]", "red"), f" {target}: {exc}"))
             finally:
-                progress.advance(task)
+                progress.update(target_tasks[target], visible=False)
+                processed_count += 1
+                if total_task is not None:
+                    progress.update(total_task, advance=1, status=f"{processed_count}/{len(targets)}")
 
     ffuf_failures = _prompt_ffuf(completed_results, args.wordlist, console, errors)
     ftp_failures = _prompt_ftp_downloads(pending_ftp, args.timeout, console, errors)

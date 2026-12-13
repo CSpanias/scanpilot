@@ -1,5 +1,8 @@
 import tempfile
 import subprocess
+import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -14,6 +17,7 @@ from scanpilot.scanner import (
     _read_ports,
     _read_observations,
     _read_services,
+    _run_nmap,
     _tcp_response_reason,
     _web_services,
     scan_target,
@@ -249,6 +253,66 @@ class NmapXmlTests(unittest.TestCase):
 
 
 class ScanWorkflowTests(unittest.TestCase):
+    def test_progress_is_read_from_a_running_subprocess(self) -> None:
+        updates = []
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            _run_nmap(
+                nmap=sys.executable,
+                args=["-u", "-c",
+                      "import time; print('Connect Scan Timing: About 25.00% done', flush=True); time.sleep(0.8)"],
+                target="192.0.2.10", output_base=Path(temp_dir) / "scan", timeout=5,
+                log_path=Path(temp_dir) / "scanpilot.log", phase="scan", on_phase=None,
+                on_progress=lambda stage, percent: updates.append((stage, percent, time.monotonic())),
+            )
+            finished = time.monotonic()
+        self.assertEqual([(stage, value) for stage, value, _ in updates], [("Connect Scan", 25.0)])
+        self.assertGreater(finished - updates[0][2], 0.1)
+
+    def test_nmap_progress_streams_before_process_exits_and_keeps_log(self) -> None:
+        updates = []
+        received = threading.Event()
+
+        def fake_nmap(command, *, stdout, **kwargs):
+            self.assertIn("--stats-every", command)
+            stdout.write("Connect Scan Timing: About 0.50% done\n")
+            stdout.flush()
+            self.assertTrue(received.wait(3), "progress was not delivered while Nmap was running")
+            stdout.write(
+                "Connect Scan Timing: About 37.25% done; ETC: 12:00\n"
+                "Connect Scan Timing: About 101.00% done\n"
+                "not a timing line\n"
+            )
+            stdout.flush()
+            return subprocess.CompletedProcess(command, 0)
+
+        def progress(stage, percent):
+            updates.append((stage, percent))
+            received.set()
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            log = Path(temp_dir) / "scanpilot.log"
+            with patch("scanpilot.scanner.subprocess.run", side_effect=fake_nmap):
+                _run_nmap(
+                    nmap="nmap", args=["-sT"], target="192.0.2.10",
+                    output_base=Path(temp_dir) / "tcp-ports", timeout=10,
+                    log_path=log, phase="full TCP port scan", on_phase=None, on_progress=progress,
+                )
+            self.assertIn("37.25% done", log.read_text(encoding="utf-8"))
+        self.assertEqual(updates, [("Connect Scan", 0.5), ("Connect Scan", 37.25)])
+
+    def test_nmap_progress_monitor_stops_on_timeout(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.scanner.subprocess.run", side_effect=subprocess.TimeoutExpired("nmap", 1)),
+                self.assertRaisesRegex(ScanError, "timed out"),
+            ):
+                _run_nmap(
+                    nmap="nmap", args=[], target="192.0.2.10",
+                    output_base=Path(temp_dir) / "scan", timeout=1,
+                    log_path=Path(temp_dir) / "scanpilot.log", phase="scan", on_phase=None,
+                    on_progress=lambda *_: None,
+                )
+
     def test_port_hints_reach_tcp_and_udp_version_callbacks(self) -> None:
         detections = []
 

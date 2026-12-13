@@ -23,6 +23,9 @@ class ServiceCheck:
     summary: str | None = None
     username: str | None = None
     mountpoint: str | None = None
+    nfs_files: tuple[str, ...] | None = None
+    nfs_context: str | None = None
+    nfs_mount_mode: Literal["rw", "ro"] | None = None
 
 
 def _nfs_exports(output: str) -> list[tuple[str, str]] | None:
@@ -103,6 +106,9 @@ def _nfs_mount_check(
     status: Literal["success", "negative", "skipped", "error"] = "error"
     directory: Path | None = mountpoint.parent if mountpoint is not None else None
     retained_mountpoint: str | None = None
+    nfs_files: tuple[str, ...] | None = None
+    nfs_context: str | None = None
+    nfs_mount_mode: Literal["rw", "ro"] | None = None
     mounted = False
     may_cleanup = not retain
     try:
@@ -182,6 +188,8 @@ def _nfs_mount_check(
                     )
             if listing.returncode == 0:
                 files = listing.stdout.splitlines()
+                nfs_files = tuple(files)
+                nfs_context = f"{identity}; NFS {mounted_version}"
                 summary = (
                     f"{export}: {'files: ' + ', '.join(files) if files else 'empty'} "
                     f"({identity}; NFS {mounted_version})"
@@ -198,6 +206,7 @@ def _nfs_mount_check(
                 if retain and mounted and mountpoint is not None:
                     mode = "read-write requested; server permissions apply" if mounted_mode == "rw" else "read-only"
                     retained_mountpoint = str(mountpoint)
+                    nfs_mount_mode = mounted_mode
                     summary += f"; mounted at {mountpoint} ({mode}); unmount: sudo umount -- {shlex.quote(str(mountpoint))}"
                 elif mountpoint is not None and _nfs_is_mounted(mountpoint):
                     try:
@@ -222,7 +231,10 @@ def _nfs_mount_check(
                 summary += f"; cleanup failed for {directory}: {exc}"
                 evidence.append(f"Cleanup failed: {exc}")
     evidence.append(f"Result: {summary}")
-    return ServiceCheck(label, action, status, "\n".join(evidence), summary, mountpoint=retained_mountpoint)
+    return ServiceCheck(
+        label, action, status, "\n".join(evidence), summary, mountpoint=retained_mountpoint,
+        nfs_files=nfs_files, nfs_context=nfs_context, nfs_mount_mode=nfs_mount_mode,
+    )
 
 
 def _ftp_check(target: str, service: DetectedService, timeout: int) -> ServiceCheck:

@@ -76,7 +76,7 @@ The terminal shows per-target scan phases and concise results for automated serv
 
 When Nmap cannot identify an open service, ScanPilot tries its existing checks for standard FTP (21/tcp), DNS (53/tcp and udp), HTTP (80, 8008 and 8080/tcp), HTTPS (443 and 8443/tcp), RPC (111/tcp and udp), SMB (139 and 445/tcp), NFS (2049/tcp and udp) and Redis (6379/tcp) ports. These are labelled as unconfirmed port hints, not fingerprints; a positively identified service takes precedence. HTTP port hints run the technology check but do not trigger ffuf prompts. Successful SMB2 host scripts also provide host-level SMB evidence, but do not identify which port responded.
 
-When `rpcinfo` reports an NFS or mountd RPC program, ScanPilot also checks NFS exports even if Nmap identified the port as another RPC service. These exports are shown as host-level results when there is no NFS or mountd port to associate with them.
+When `rpcinfo` reports an NFS or mountd RPC program, ScanPilot also checks NFS exports even if Nmap identified the port as another RPC service. Exports, listings and mount paths are grouped beneath a detected NFS or mountd port, or a matching NFS RPC registration. They remain labelled as host-level results and are shown separately when no suitable port is available.
 
 For an open TCP port that Nmap labels `ftp` only from its port table, a successful `ftp-anon` script result also triggers the FTP check. ScanPilot labels this as script evidence. Other table-only guesses are not treated as confirmed services.
 

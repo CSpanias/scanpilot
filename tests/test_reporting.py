@@ -13,6 +13,110 @@ from scanpilot.service_checks import ServiceCheck
 
 
 class ServiceOutputTests(unittest.TestCase):
+    def test_nfs_exports_are_grouped_with_separate_mount_and_unmount_lines(self) -> None:
+        services = (DetectedService(2049, "tcp", "nlockmgr"),)
+        path = "/home/kali/scans/remote/nfs-site_backups/mount"
+        checks = (
+            ServiceCheck("RPC", "Listing", "success", "program vers proto port service\n100003 3 tcp 2049 nfs"),
+            ServiceCheck("NFS", "Listing", "success",
+                         "Export list for remote:\n/site_backups (everyone)\n/other *"),
+            ServiceCheck(
+                "NFS mount", "Inspecting /site_backups", "success", "raw evidence",
+                "original long summary", mountpoint=path,
+                nfs_files=("App_Browsers", "Config", "Web.config"),
+                nfs_context="root; NFS default", nfs_mount_mode="rw",
+            ),
+            ServiceCheck(
+                "NFS mount", "Inspecting /other", "success", "other evidence",
+                "/other: empty", mountpoint="/home/kali/nfs other/mount", nfs_files=(),
+                nfs_context="root; NFS 4.2", nfs_mount_mode="ro",
+            ),
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("remote", Path(temp_dir), (2049,), (), (), (), services)
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                failures = _print_checks(
+                    result, 15, Console(file=stdout, width=120),
+                    Console(file=stderr, width=120), lambda *_: None,
+                )
+            evidence = (Path(temp_dir) / "service-checks.txt").read_text(encoding="utf-8")
+        text = stdout.getvalue()
+        self.assertEqual(failures, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertIn("2049/tcp    nlockmgr     RPC versions: 3", text)
+        self.assertIn("  ● NFS exports (host)", text)
+        self.assertIn("    ● /site_backups (everyone)", text)
+        self.assertIn("      Files: App_Browsers, Config, Web.config", text)
+        self.assertIn("      Access: root; NFS default", text)
+        self.assertIn(f"      Mounted: {path} (read-write requested; server permissions apply)", text)
+        self.assertIn(f"      Unmount: sudo umount -- {path}", text)
+        self.assertIn("    ● /other (*)\n      Files: empty", text)
+        self.assertIn("Mounted: /home/kali/nfs other/mount (read-only)", text)
+        self.assertIn("Unmount: sudo umount -- '/home/kali/nfs other/mount'", text)
+        self.assertNotIn("original long summary", text)
+        self.assertNotIn("NFS (host)  Exports", text)
+        self.assertIn("raw evidence", evidence)
+        self.assertTrue(all(not line.endswith(" ") for line in text.splitlines()))
+
+    def test_nfs_remains_host_level_without_matching_nfs_rpc_registration(self) -> None:
+        services = (DetectedService(2049, "tcp", "nlockmgr"),)
+        checks = (
+            ServiceCheck("RPC", "Listing", "success",
+                         "program vers proto port service\n100021 3 tcp 2049 nlockmgr\n"
+                         "100003 3 udp 2049 nfs"),
+            ServiceCheck("NFS", "Listing", "success", "Export list for remote:\n/share *"),
+        )
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("remote", Path(temp_dir), (2049,), (), (), (), services)
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                failures = _print_checks(
+                    result, 15, Console(file=output, width=120),
+                    Console(file=io.StringIO()), lambda *_: None,
+                )
+        self.assertEqual(failures, 0)
+        self.assertIn("● NFS (host)  Exports", output.getvalue())
+        self.assertNotIn("  ● NFS exports (host)", output.getvalue())
+
+    def test_nfs_port_hint_remains_labelled_unconfirmed(self) -> None:
+        service = DetectedService(2049, "tcp", "nfs", port_guess=True)
+        check = ServiceCheck("NFS", "Listing", "success", "Export list for remote:\n/share *")
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("remote", Path(temp_dir), (2049,), (), (), (), (service,))
+            with patch("scanpilot.cli.run_service_checks", return_value=(check,)):
+                failures = _print_checks(
+                    result, 15, Console(file=output, width=150),
+                    Console(file=io.StringIO()), lambda *_: None,
+                )
+        self.assertEqual(failures, 0)
+        self.assertIn("standard port hint; service unconfirmed", output.getvalue())
+        self.assertIn("/share (*)", output.getvalue())
+
+    def test_failed_nfs_listing_still_reports_retained_mount_and_error(self) -> None:
+        path = "/home/kali/scans/target/nfs-share/mount"
+        checks = (
+            ServiceCheck("NFS", "Listing", "success", "Export list for remote:\n/share *"),
+            ServiceCheck(
+                "NFS mount", "Inspecting /share", "error", "listing denied",
+                "/share: listing denied", mountpoint=path, nfs_mount_mode="rw",
+            ),
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("remote", Path(temp_dir), (2049,), (), (), (),
+                                (DetectedService(2049, "tcp", "nfs"),))
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                failures = _print_checks(
+                    result, 15, Console(file=stdout, width=150),
+                    Console(file=stderr, width=150), lambda *_: None,
+                )
+        self.assertEqual(failures, 1)
+        self.assertIn("listing denied", stderr.getvalue())
+        self.assertIn(f"Mounted: {path}", stdout.getvalue())
+        self.assertIn(f"Unmount: sudo umount -- {path}", stdout.getvalue())
+
     def test_port_hint_is_visible_and_saved_with_check_evidence(self) -> None:
         service = DetectedService(445, "tcp", "microsoft-ds", port_guess=True)
         check = ServiceCheck("MICROSOFT-DS 445/tcp", "Listing shares", "error", "access denied")
@@ -29,7 +133,7 @@ class ServiceOutputTests(unittest.TestCase):
         self.assertIn("Standard port hint; service unconfirmed", output.getvalue())
         self.assertIn("445/tcp microsoft-ds (standard port hint; unconfirmed)", evidence)
 
-    def test_rpc_discovered_nfs_is_reported_as_host_level_without_inventing_port(self) -> None:
+    def test_rpc_discovered_nfs_is_grouped_under_registered_port(self) -> None:
         services = (DetectedService(111, "tcp", "rpcbind"), DetectedService(2049, "tcp", "nlockmgr"))
         rpc = ServiceCheck(
             "RPC", "Listing registered RPC services", "success",
@@ -49,10 +153,11 @@ class ServiceOutputTests(unittest.TestCase):
                         Console(file=stderr, width=200), lambda *_: None,
                     )
             text = stdout.getvalue() + stderr.getvalue()
-            self.assertIn("NFS (host)", text)
+            self.assertIn("NFS exports (host)", text)
+            self.assertIn("2049/tcp", text)
             if nfs.status == "error" or nfs.details == "unexpected output":
                 self.assertEqual(failures, 1)
-                self.assertIn("NFS (host)", stderr.getvalue())
+                self.assertIn("NFS exports (host)", stderr.getvalue())
             else:
                 self.assertEqual(failures, 0)
                 self.assertIn("/site_backups (everyone)", text)
@@ -73,7 +178,7 @@ class ServiceOutputTests(unittest.TestCase):
                     lambda *_: None,
                 )
         self.assertEqual(failures, 1)
-        self.assertIn("NFS (host)", errors.getvalue())
+        self.assertIn("/share", errors.getvalue())
         self.assertIn("mount failed", errors.getvalue())
 
     def test_user_sample_renders_concise_per_port_results_and_keeps_raw_evidence(self) -> None:
@@ -133,7 +238,8 @@ class ServiceOutputTests(unittest.TestCase):
         self.assertIn("● 111/tcp", text)
         self.assertIn(f"{'80/tcp':<11} {'http':<12} Apache: 2.4.18; HTML5; HTTPServer:", text)
         self.assertIn(f"{'111/tcp':<11} {'rpcbind':<12} RPC services: portmapper, mountd, nfs, nlockmgr", text)
-        self.assertIn(f"{'2049/tcp':<11} {'nfs':<12} Exports: /mnt/share (*)", text)
+        self.assertIn(f"{'2049/tcp':<11} {'nfs':<12} NFS exports (host)", text)
+        self.assertIn("/mnt/share (*)", text)
         self.assertIn(f"{'34341/tcp':<11} {'nlockmgr':<12} RPC versions: 1, 3, 4", text)
         self.assertIn(f"{'34794/tcp':<11} {'mountd':<12} RPC versions: 1", text)
         self.assertNotIn("Country[RESERVED]", text)
@@ -207,7 +313,7 @@ class ServiceOutputTests(unittest.TestCase):
                     result, 15, Console(file=stdout), Console(file=stderr), lambda *_: None
                 )
         self.assertEqual(failures, 1)
-        self.assertIn("20048/tcp", stderr.getvalue())
+        self.assertIn("NFS exports (host)", stderr.getvalue())
         self.assertIn("showmount not found", stderr.getvalue())
 
     def test_mountd_only_shows_exports_when_sudo_is_declined(self) -> None:
@@ -226,8 +332,8 @@ class ServiceOutputTests(unittest.TestCase):
                     result, 15, Console(file=output, width=200), Console(file=io.StringIO()), lambda *_: None
                 )
         self.assertEqual(failures, 0)
-        self.assertIn("! 20048/tcp", output.getvalue())
-        self.assertIn("Exports: /share (*)", output.getvalue())
+        self.assertIn("20048/tcp", output.getvalue())
+        self.assertIn("! /share (*)", output.getvalue())
         self.assertIn("sudo inspection declined", output.getvalue())
 
     def test_unparseable_output_is_not_reported_as_success(self) -> None:

@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from textwrap import dedent
 from typing import Callable, Literal
 
 from rich.console import Console, Group
+from rich.padding import Padding
 from rich.progress import (
     BarColumn,
     Progress,
@@ -39,7 +41,7 @@ from .scanner import (
     target_directory_name,
 )
 from .reporting import summarize_service
-from .service_checks import ServiceCheck, _ftp_download, _nfs_mount_check, run_service_checks
+from .service_checks import ServiceCheck, _ftp_download, _nfs_exports, _nfs_mount_check, _rpc_rows, run_service_checks
 from .targets import TargetError, load_targets, validate_target
 
 
@@ -296,6 +298,75 @@ def _print_result(result: ScanResult, console: Console) -> None:
     console.print(Text.assemble(("[*]", "cyan"), f" Evidence: {result.directory}"))
 
 
+def _print_nfs_exports(
+    checks: tuple[ServiceCheck, ...],
+    console: Console,
+    errors: Console,
+    heading: str,
+    indent: int = 0,
+) -> bool:
+    check = next(item for item in checks if item.service == "NFS")
+    exports = _nfs_exports(check.details) if check.status == "success" else None
+    status = check.status
+    detail = ""
+    parse_error = status == "success" and exports is None
+    if parse_error:
+        status, detail = "error", "Could not interpret tool output; see service-checks.txt"
+    elif status != "success":
+        _, detail = summarize_service(DetectedService(0, "tcp", "nfs"), checks)
+    elif not exports:
+        status, detail = "negative", "No exports listed"
+
+    symbols = {
+        "success": ("●", "red"), "negative": ("✔", "green"),
+        "skipped": ("!", "yellow"), "error": ("!", "yellow"),
+    }
+
+    def line(text: str, level: int, state: str | None = None) -> None:
+        safe = "".join(char if char.isprintable() else f"\\x{ord(char):02x}" for char in text)
+        destination = errors if state == "error" else console
+        if state is None:
+            rendered = Text(safe)
+        else:
+            symbol, style = symbols[state]
+            rendered = Text.assemble((symbol, style), f" {safe}")
+        destination.print(Padding(rendered, (0, 0, 0, level), expand=False))
+
+    line(f"{heading}{': ' + detail if detail else ''}", indent, status)
+    if not exports:
+        return parse_error
+    mounts = [item for item in checks if item.service == "NFS mount"]
+    matched: set[str] = set()
+    for export, clients in exports:
+        client_text = (
+            f" {clients}" if clients.startswith("(") and clients.endswith(")")
+            else f" ({clients})" if clients else ""
+        )
+        mount = next((item for item in mounts if item.action == f"Inspecting {export}"), None)
+        if mount is not None:
+            matched.add(mount.action)
+        line(f"{export}{client_text}", indent + 2, mount.status if mount else "success")
+        if mount is None:
+            continue
+        if mount.nfs_files is not None:
+            line(f"Files: {', '.join(mount.nfs_files) if mount.nfs_files else 'empty'}", indent + 4)
+            if mount.nfs_context:
+                line(f"Access: {mount.nfs_context}", indent + 4)
+            if mount.status == "error":
+                line(f"Details: {mount.summary or mount.details}", indent + 4, "error")
+        else:
+            message = (mount.summary or mount.details).removeprefix(f"{export}: ")
+            line(f"Details: {message}", indent + 4, "error" if mount.status == "error" else None)
+        if mount.mountpoint and mount.nfs_mount_mode:
+            mode = "read-write requested; server permissions apply" if mount.nfs_mount_mode == "rw" else "read-only"
+            line(f"Mounted: {mount.mountpoint} ({mode})", indent + 4)
+            line(f"Unmount: sudo umount -- {shlex.quote(mount.mountpoint)}", indent + 4)
+    for mount in mounts:
+        if mount.action not in matched:
+            line(mount.summary or mount.details, indent + 2, mount.status)
+    return parse_error
+
+
 def _print_checks(
     result: ScanResult,
     timeout: int,
@@ -341,12 +412,43 @@ def _print_checks(
     ports: list[tuple[int, Literal["tcp", "udp"]]] = [(port, "tcp") for port in result.tcp_open] + [
         (port, "udp") for port in result.udp_open
     ]
-    nfs_detected = any(service.name == "nfs" for service in result.services)
-    mountd_exports_shown = False
+    has_nfs = any(check.service == "NFS" for check in checks)
+    nfs_parent = next(
+        (key for key in ports if key in detected and detected[key].name == "nfs"), None
+    ) if has_nfs else None
+    rpc = next((check for check in checks if check.service == "RPC" and check.status == "success"), None)
+    rows = _rpc_rows(rpc.details) if rpc is not None else None
+    if has_nfs and nfs_parent is None and rows is not None:
+        nfs_parent = next((
+            key for key in ports
+            if key in detected and detected[key].name in {"rpcbind", "nlockmgr", "mountd"}
+            and any(program == "100003" and port == key[0] and protocol in {key[1], key[1] + "6"}
+                    for program, _, protocol, port, _ in rows)
+        ), None)
+    if has_nfs and nfs_parent is None:
+        nfs_parent = next(
+            (key for key in ports if key in detected and detected[key].name == "mountd"), None
+        )
     nfs_shown = False
     displayed = 0
     for port, protocol in ports:
         service = detected.get((port, protocol), DetectedService(port, protocol, "unknown"))
+        if service.name == "nfs" and (port, protocol) != nfs_parent:
+            continue
+        if (port, protocol) == nfs_parent and (
+            service.name == "nfs" or (
+                service.name == "mountd" and not any(check.service == "RPC" for check in checks)
+            )
+        ):
+            port_label = f"{port}/{protocol}"
+            hint = " (standard port hint; service unconfirmed)" if service.port_guess else ""
+            if _print_nfs_exports(
+                checks, console, errors, f"{port_label:<11} {service.name:<12} NFS exports (host){hint}"
+            ):
+                parse_errors.add("NFS")
+            nfs_shown = True
+            displayed += 1
+            continue
         if service.name == "nfs":
             labels = {"NFS"}
         elif service.name in {"rpcbind", "nlockmgr", "mountd"}:
@@ -359,23 +461,6 @@ def _print_checks(
         ):
             continue
         status, details = summarize_service(service, checks)
-        if (
-            service.name == "mountd"
-            and not nfs_detected
-            and not mountd_exports_shown
-            and any(check.service == "RPC" for check in checks)
-        ):
-            host_status, host_details = summarize_service(
-                DetectedService(port, protocol, "nfs"), checks
-            )
-            if any(check.service == "NFS" for check in checks):
-                details += f"; host {host_details}"
-                mountd_exports_shown = True
-                if host_status in {"error", "skipped"}:
-                    status = host_status
-                if host_status == "error":
-                    if host_details.startswith("Could not interpret tool output"):
-                        parse_errors.add("NFS")
         if status == "error" and details.startswith("Could not interpret tool output"):
             if service.name == "nfs" or (
                 service.name == "mountd" and not any(check.service == "RPC" for check in checks)
@@ -406,27 +491,14 @@ def _print_checks(
         destination.print(Text.assemble(
             (symbol, style), f" {port_label:<11} {service.name:<12} {details}"
         ))
-        if service.name == "nfs" or (
-            service.name == "mountd" and any(check.service == "NFS" for check in checks)
-            and (mountd_exports_shown or not any(check.service == "RPC" for check in checks))
-        ):
+        if (port, protocol) == nfs_parent:
+            if _print_nfs_exports(checks, console, errors, "NFS exports (host)", 2):
+                parse_errors.add("NFS")
             nfs_shown = True
         displayed += 1
-    if not nfs_shown and any(check.service == "NFS" for check in checks):
-        status, details = summarize_service(DetectedService(0, "tcp", "nfs"), checks)
-        if status == "error" and details.startswith("Could not interpret tool output"):
+    if not nfs_shown and has_nfs:
+        if _print_nfs_exports(checks, console, errors, "NFS (host)  Exports"):
             parse_errors.add("NFS")
-        details = "".join(
-            char if char.isprintable() else f"\\x{ord(char):02x}" for char in details
-        )
-        symbol, style = {
-            "success": ("●", "red"),
-            "negative": ("✔", "green"),
-            "skipped": ("!", "yellow"),
-            "error": ("!", "yellow"),
-        }[status]
-        destination = errors if status == "error" else console
-        destination.print(Text.assemble((symbol, style), f" NFS (host)  {details}"))
         displayed += 1
     if not displayed:
         console.print(Text("No additional automated checks for detected ports.", style="dim"))
@@ -602,11 +674,22 @@ def _nfs_inspector(
                 or not isinstance(data.get("details"), str)
                 or not isinstance(data.get("summary"), str)
                 or data.get("mountpoint") not in {None, str(mountpoint)}
+                or (
+                    data.get("nfs_files") is not None
+                    and (
+                        not isinstance(data["nfs_files"], list)
+                        or not all(isinstance(item, str) for item in data["nfs_files"])
+                    )
+                )
+                or (data.get("nfs_context") is not None and not isinstance(data["nfs_context"], str))
+                or data.get("nfs_mount_mode") not in {None, "rw", "ro"}
             ):
                 raise ValueError("unexpected response")
             return finish(ServiceCheck(
                 label, action, data["status"], data["details"], data["summary"],
                 mountpoint=data.get("mountpoint"),
+                nfs_files=tuple(data["nfs_files"]) if data.get("nfs_files") is not None else None,
+                nfs_context=data.get("nfs_context"), nfs_mount_mode=data.get("nfs_mount_mode"),
             ))
         except (ValueError, TypeError) as exc:
             message = f"{export}: invalid sudo inspection response: {exc}"

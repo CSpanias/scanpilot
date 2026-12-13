@@ -486,6 +486,9 @@ class ServiceCheckTests(unittest.TestCase):
         self.assertIn("mounted at", check.summary)
         self.assertIn("read-write requested; server permissions apply", check.summary)
         self.assertIn("sudo umount --", check.summary)
+        self.assertEqual(check.nfs_files, ("file.txt",))
+        self.assertEqual(check.nfs_context, "root; NFS default")
+        self.assertEqual(check.nfs_mount_mode, "rw")
         self.assertIn("rw,nosuid,nodev,noexec,hard", run.call_args_list[0].args[0][4])
         self.assertEqual(run.call_count, 2)
 
@@ -715,6 +718,9 @@ class ServiceCheckTests(unittest.TestCase):
                 "status": "success", "details": "mount evidence",
                 "summary": f"/share: mounted at {mountpoint}; unmount: sudo umount -- {mountpoint}",
                 "mountpoint": mountpoint,
+                "nfs_files": ["file.txt", "a,b"],
+                "nfs_context": "root; NFS default",
+                "nfs_mount_mode": "rw",
             }
             return subprocess.CompletedProcess(command, 0, json.dumps(data), "")
 
@@ -734,6 +740,9 @@ class ServiceCheckTests(unittest.TestCase):
             self.assertEqual(mountpoint.parent.parent, Path(temp).resolve())
             self.assertTrue(mountpoint.is_dir())
             self.assertIn(str(mountpoint), check.summary)
+            self.assertEqual(check.nfs_files, ("file.txt", "a,b"))
+            self.assertEqual(check.nfs_context, "root; NFS default")
+            self.assertEqual(check.nfs_mount_mode, "rw")
         self.assertEqual(check.status, "success")
 
     def test_nfs_sudo_declined_and_authentication_failed(self) -> None:

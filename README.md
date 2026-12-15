@@ -10,7 +10,7 @@ ScanPilot is an orchestration and evidence tool, not a general-purpose exploitat
 - [uv](https://docs.astral.sh/uv/)
 - Nmap installed and available on `PATH`
 - Root/raw-socket privileges may be needed for UDP scans
-- Optional: ffuf and a web-content wordlist, for prompted web enumeration
+- Optional with `--check`: ffuf and a web-content wordlist, for prompted web enumeration
 - For service checks: `whatweb`, `showmount`, `rpcinfo`, `dig`, `smbclient`, `redis-cli` and GNU `wget` as applicable
 - NFS export inspection requires Linux, root privileges, and NFS client tools (`mount.nfs`, `mount`, `umount`, `ls` and `stat`)
 
@@ -28,6 +28,7 @@ Targets must be individual IP addresses or hostnames; CIDR ranges are deliberate
 ```bash
 scanpilot 192.0.2.10
 scanpilot app.example.test --udp
+scanpilot app.example.test --check
 scanpilot -iL targets.txt --jobs 2 --timeout 1200
 scanpilot -iL targets.txt --udp --udp-top-ports 100
 ```
@@ -41,6 +42,7 @@ Run `scanpilot --help` for grouped options, defaults and examples. Terminal outp
 | Option | Default | Description |
 | --- | --- | --- |
 | `-iL`, `--targets-file` | — | Read targets from a file instead of one positional target. |
+| `--check` | Off | Run applicable service checks after service detection, including their existing optional prompts. |
 | `--udp` | Off | Scan the top 100 UDP ports by default, not all ports. |
 | `--udp-top-ports` | `100` | UDP port count when enabled: `20`, `100` or `1000`. |
 | `--jobs` | `1` | Number of targets scanned concurrently, from `1` to `4`; higher values increase load. |
@@ -65,24 +67,24 @@ For each target, ScanPilot:
 
 1. Checks host availability with Nmap host discovery (`-sn`). If no probe receives a response, warns and continues rather than assuming the host is down.
 2. Runs a full TCP connect scan (`-sT -p-`) with `-Pn`, including when discovery receives no response. Open or closed TCP ports provide a later response indication. Immediately displays confirmed open ports and any unverified Nmap port-based service hints.
-3. Runs default scripts and version detection (`-sC -sV`) only on TCP ports reported `open`, then displays detected services, version information and concise script output before additional checks. Open ports and service results are displayed in tables; port 111 and low-priority Windows RPC, NetBIOS, and HTTPAPI ports are omitted from the tables with a note pointing to the Nmap evidence. SSH host-key fingerprints are also omitted from the terminal, but all full script output is preserved in the Nmap evidence.
+3. Runs default scripts and version detection (`-sC -sV`) only on TCP ports reported `open`, then displays detected services, version information and concise script output. Open ports and service results are displayed in tables; port 111 and low-priority Windows RPC, NetBIOS, and HTTPAPI ports are omitted from the tables with a note pointing to the Nmap evidence. SSH host-key fingerprints are also omitted from the terminal, but all full script output is preserved in the Nmap evidence.
 4. If `--udp` is enabled, scans the selected common UDP ports, immediately displays the results, then runs `-sC -sV` only on UDP ports reported `open` and displays the results.
 5. Reports `open|filtered` UDP ports separately as ambiguous, not confirmed open. Port 111 is omitted from the tables for both protocols.
-6. Runs unauthenticated service checks and displays their results.
-7. After scanning, prompts to run ffuf for each HTTP or HTTPS service identified by Nmap, except WinRM-related ports 5985, 5986 and 47001.
-8. After service checks and web enumeration finish, offers optional recursive downloads for successful FTP logins.
+6. If `--check` is enabled, runs applicable unauthenticated service checks and displays their results.
+7. With `--check`, prompts to run ffuf for each HTTP or HTTPS service identified by Nmap, except WinRM-related ports 5985, 5986 and 47001.
+8. With `--check`, after service checks and web enumeration finish, offers optional recursive downloads for successful FTP logins.
 
-The terminal shows per-target scan phases and concise results for automated service checks. Interactive progress bars show Nmap's reported percentage for its current scan task, not an estimate of the entire target; phases without a percentage remain indeterminate. Multiple targets also have a separate processed-target counter. A red dot marks information found automatically, a green check marks a negative result, and a yellow exclamation mark indicates a skipped or failed check requiring attention. Checks include WhatWeb technology fingerprints; FTP logins using `anonymous` and, if rejected, `ftp`; NFS exports; registered RPC services; DNS root SOA queries; SMB share listing with an empty username and password; and unauthenticated Redis PING. SMB is checked separately on each detected SMB TCP port; the server may map empty credentials to a guest account. NFS and RPC checks run once per host. SSH and database logins requiring credentials, FTPS and unsupported services are omitted from the additional-checks display and recorded as skipped in `service-checks.txt`. Full tool output is saved in that file in the target's evidence folder. Missing tools, failures, timeouts and unrecognized output are reported explicitly and result in a nonzero exit status.
+By default, ScanPilot stops after port scanning and service detection. Pass `--check` to run the additional service checks and their existing follow-ups. The terminal shows per-target scan phases and concise results for automated service checks. Interactive progress bars show Nmap's reported percentage for its current scan task, not an estimate of the entire target; phases without a percentage remain indeterminate. Multiple targets also have a separate processed-target counter. A red dot marks information found automatically, a green check marks a negative result, and a yellow exclamation mark indicates a skipped or failed check requiring attention. Checks include WhatWeb technology fingerprints; FTP logins using `anonymous` and, if rejected, `ftp`; NFS exports; registered RPC services; DNS root SOA queries; SMB share listing with an empty username and password; and unauthenticated Redis PING. SMB is checked separately on each detected SMB TCP port; the server may map empty credentials to a guest account. NFS and RPC checks run once per host. SSH and database logins requiring credentials, FTPS and unsupported services are omitted from the additional-checks display and recorded as skipped in `service-checks.txt`. Full tool output is saved in that file in the target's evidence folder. Missing tools, failures, timeouts and unrecognized output are reported explicitly and result in a nonzero exit status.
 
-When Nmap cannot identify an open service, ScanPilot tries its existing checks for standard FTP (21/tcp), DNS (53/tcp and udp), HTTP (80, 8008 and 8080/tcp), HTTPS (443 and 8443/tcp), RPC (111/tcp and udp), SMB (139 and 445/tcp), NFS (2049/tcp and udp) and Redis (6379/tcp) ports. These are labelled as unconfirmed port hints, not fingerprints; a positively identified service takes precedence. HTTP port hints run the technology check but do not trigger ffuf prompts. Successful SMB2 host scripts also provide host-level SMB evidence, but do not identify which port responded.
+With `--check`, when Nmap cannot identify an open service, ScanPilot tries its existing checks for standard FTP (21/tcp), DNS (53/tcp and udp), HTTP (80, 8008 and 8080/tcp), HTTPS (443 and 8443/tcp), RPC (111/tcp and udp), SMB (139 and 445/tcp), NFS (2049/tcp and udp) and Redis (6379/tcp) ports. These are labelled as unconfirmed port hints, not fingerprints; a positively identified service takes precedence. HTTP port hints run the technology check but do not trigger ffuf prompts. Successful SMB2 host scripts also provide host-level SMB evidence, but do not identify which port responded.
 
 When `rpcinfo` reports an NFS or mountd RPC program, ScanPilot also checks NFS exports even if Nmap identified the port as another RPC service. Exports, listings and mount paths are grouped beneath a detected NFS or mountd port, or a matching NFS RPC registration. They remain labelled as host-level results and are shown separately when no suitable port is available.
 
 For an open TCP port that Nmap labels `ftp` only from its port table, a successful `ftp-anon` script result also triggers the FTP check. ScanPilot labels this as script evidence. Other table-only guesses are not treated as confirmed services.
 
-After an FTP login succeeds, ScanPilot lists the top-level directory without downloading files. It displays the first five entries and saves the full listing in `service-checks.txt`. After all service checks and web enumeration finish, it asks whether to download the accessible directory tree with GNU `wget` into `ftp-<port>` in the target's evidence folder, using the accepted login identity. Downloads default to no and are skipped with a warning in non-interactive mode. Confirmed downloads have **no size cap or total time limit** and can take a long time or exhaust disk space, but do not delay the preceding enumeration. Per-connection timeouts still apply. A separate download log and the download result are preserved as evidence; partial downloads and errors are reported. Symbolic links to files are retrieved; `wget` does not recursively traverse symbolic links to directories.
+With `--check`, after an FTP login succeeds, ScanPilot lists the top-level directory without downloading files. It displays the first five entries and saves the full listing in `service-checks.txt`. After all service checks and web enumeration finish, it asks whether to download the accessible directory tree with GNU `wget` into `ftp-<port>` in the target's evidence folder, using the accepted login identity. Downloads default to no and are skipped with a warning in non-interactive mode. Confirmed downloads have **no size cap or total time limit** and can take a long time or exhaust disk space, but do not delay the preceding enumeration. Per-connection timeouts still apply. A separate download log and the download result are preserved as evidence; partial downloads and errors are reported. Symbolic links to files are retrieved; `wget` does not recursively traverse symbolic links to directories.
 
-On Linux, ScanPilot asks once per target before mounting listed NFS exports under that target's evidence directory. It uses sudo when necessary, tries a read-write mount first, then read-only if mounting read-write fails. A read-write mount request does not guarantee write access: server-side export and file permissions still apply. Mounts use `nosuid`, `nodev` and `noexec`; read-write mounts use hard NFS semantics and may block if the server becomes unavailable. ScanPilot tries the default NFS version and then 4.2, 4.1, 4.0 and 3. Declining skips inspection. Non-interactive runs do not retain mounts; when already root, they continue to use temporary read-only mounts.
+With `--check` on Linux, ScanPilot asks once per target before mounting listed NFS exports under that target's evidence directory. It uses sudo when necessary, tries a read-write mount first, then read-only if mounting read-write fails. A read-write mount request does not guarantee write access: server-side export and file permissions still apply. Mounts use `nosuid`, `nodev` and `noexec`; read-write mounts use hard NFS semantics and may block if the server becomes unavailable. ScanPilot tries the default NFS version and then 4.2, 4.1, 4.0 and 3. Declining skips inspection. Non-interactive runs do not retain mounts; when already root, they continue to use temporary read-only mounts.
 
 ScanPilot lists each export's top-level entries. If listing as root fails and the export's numeric owner is visible and nonzero, it retries as that UID and GID without creating an account. Root squash cannot be determined reliably from a failed listing, and the visible owner may not be the identity needed for access.
 
@@ -122,8 +124,8 @@ UDP output files are added when UDP scanning is enabled; service-detection files
 - A full TCP scan can be slow. The default timeout applies to each Nmap command; a target with multiple scan phases may take longer than one timeout interval.
 - UDP `open|filtered` is inconclusive. A clean or incomplete scan does not establish that a host is secure.
 - Version detection and default scripts send probes and may affect services. Use them only within scope and consider operational impact.
-- Service checks make additional connections, including FTP and SMB anonymous login attempts. Most operations have a timeout of 15 seconds, or `--timeout` if shorter. FTP downloads have per-connection timeouts but no total duration or size limit.
+- With `--check`, service checks make additional connections, including FTP and SMB anonymous login attempts. Most operations have a timeout of 15 seconds, or `--timeout` if shorter. FTP downloads have per-connection timeouts but no total duration or size limit.
 - WhatWeb uses aggression level one and does not follow redirects, so it only fingerprints the detected URL.
 - NFS export listing requires the mount service and may not work with NFSv4-only servers. An accepted Redis PING does not imply other commands are permitted.
-- Recursive web enumeration generates additional requests; verify the target and permitted scope before accepting an ffuf prompt.
+- With `--check`, recursive web enumeration generates additional requests; verify the target and permitted scope before accepting an ffuf prompt.
 - UDP scans may require elevated privileges. Errors are retained in the per-target log and reported rather than silently treated as success.

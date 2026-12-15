@@ -188,12 +188,36 @@ class ConsoleOutputTests(unittest.TestCase):
                     ServiceCheck("FTP 21/tcp", "Login", "negative", "Rejected"),
                 )),
             ):
-                code = main(["192.0.2.10", "--output-dir", temp_dir])
+                code = main(["192.0.2.10", "--check", "--output-dir", temp_dir])
         text = output.getvalue()
         self.assertEqual(code, 0)
         self.assertNotIn("\n\n\n", text)
         self.assertIn("[192.0.2.10 | Additional Service Checks]\n\n", text)
         self.assertIn("\n\n[*] 192.0.2.10: TCP service detection", text)
+
+    def test_service_checks_and_follow_up_prompts_are_skipped_by_default(self) -> None:
+        stdout = io.StringIO()
+
+        def fake_scan(*, target, directory, **kwargs):
+            directory.mkdir(parents=True)
+            return ScanResult(target, directory, (), (), ())
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                patch("scanpilot.cli.run_service_checks") as checks,
+                patch("scanpilot.cli._prompt_ffuf") as ffuf,
+                patch("scanpilot.cli._prompt_ftp_downloads") as ftp,
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = main(["192.0.2.10", "--output-dir", temp_dir])
+
+        self.assertEqual(code, 0)
+        checks.assert_not_called()
+        ffuf.assert_not_called()
+        ftp.assert_not_called()
+        self.assertNotIn("Additional Service Checks", stdout.getvalue())
 
     def test_ftp_downloads_require_interactive_confirmation_and_save_result(self) -> None:
         login = ServiceCheck("FTP 21/tcp", "Login", "success", "accepted", username="ftp")
@@ -238,7 +262,7 @@ class ConsoleOutputTests(unittest.TestCase):
                 patch("scanpilot.cli._prompt_ftp_downloads", side_effect=lambda *args: events.append("ftp") or 0) as prompt,
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                code = main(["192.0.2.10", "--output-dir", temp_dir])
+                code = main(["192.0.2.10", "--check", "--output-dir", temp_dir])
         self.assertEqual(code, 0)
         self.assertEqual(events, ["checks", "ffuf", "ftp"])
         self.assertEqual(prompt.call_args.args[0][0][1], login)
@@ -283,7 +307,7 @@ class ConsoleOutputTests(unittest.TestCase):
                 contextlib.redirect_stdout(stdout),
                 contextlib.redirect_stderr(stderr),
             ):
-                code = main(["192.0.2.10", "--output-dir", temp_dir])
+                code = main(["192.0.2.10", "--check", "--output-dir", temp_dir])
         self.assertEqual(code, 0)
         self.assertEqual(stderr.getvalue(), "")
 
@@ -315,7 +339,7 @@ class ConsoleOutputTests(unittest.TestCase):
         help_text = _build_parser().format_help()
         for expected in (
             "Scan Options:", "Output And Tools:", "Examples:",
-            "--targets-file", "--udp-top-ports", "--jobs", "--timeout", "--timing",
+            "--targets-file", "--check", "--udp-top-ports", "--jobs", "--timeout", "--timing",
             "--output-dir", "--nmap", "--wordlist", "--version",
             "default: 100", "default: 1200", "scanpilot 192.0.2.10",
         ):
@@ -335,6 +359,7 @@ class ConsoleOutputTests(unittest.TestCase):
         help_text = " ".join(_build_parser().format_help().split())
         for expected in (
             "targets to scan concurrently", "higher values increase load",
+            "Run applicable service checks after service detection",
             "per Nmap command, not per target", "host discovery is capped at 30 seconds",
             "service checks at 15", "2 is slower, 3 is normal",
             "4 is faster and more aggressive", "timestamped run folder containing scan evidence",
@@ -404,7 +429,7 @@ class ConsoleOutputTests(unittest.TestCase):
                 patch("scanpilot.service_checks._ftp_check", return_value=ftp),
                 contextlib.redirect_stdout(stdout),
             ):
-                code = main(["192.0.2.10", "--output-dir", temp_dir])
+                code = main(["192.0.2.10", "--check", "--output-dir", temp_dir])
             evidence = next(Path(temp_dir).iterdir()) / "192.0.2.10" / "service-checks.txt"
             self.assertIn("Login accepted.", evidence.read_text(encoding="utf-8"))
 
@@ -433,7 +458,7 @@ class ConsoleOutputTests(unittest.TestCase):
                 contextlib.redirect_stdout(stdout),
                 contextlib.redirect_stderr(stderr),
             ):
-                code = main(["192.0.2.10", "--output-dir", temp_dir])
+                code = main(["192.0.2.10", "--check", "--output-dir", temp_dir])
             evidence = next(Path(temp_dir).iterdir()) / "192.0.2.10" / "service-checks.txt"
             self.assertIn("showmount not found", evidence.read_text(encoding="utf-8"))
         self.assertEqual(code, 1)
@@ -479,7 +504,7 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertRegex(run_directories[0], r"^192\.0\.2\.10_\d{8}-\d{6}$")
         self.assertIn("192.0.2.10: Full TCP port scan", stdout.getvalue())
-        self.assertIn("No additional automated checks for detected ports.", stdout.getvalue())
+        self.assertNotIn("Additional Service Checks", stdout.getvalue())
         self.assertIn("1 completed, 0 failed", stdout.getvalue())
         self.assertTrue(stdout.getvalue().startswith(f"ScanPilot {__version__}\n\n[Scan Configuration]"))
         self.assertIn("[Scan Configuration]\n\n[*] 1 target(s)", stdout.getvalue())

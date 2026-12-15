@@ -155,7 +155,9 @@ class FfufTests(unittest.TestCase):
                 patch("scanpilot.cli._ffuf_results", return_value=[]),
                 patch("scanpilot.cli._ffuf_request_errors", return_value=0),
             ):
-                code = main(["192.0.2.10", "--output-dir", temp_dir, "--wordlist", str(wordlist)])
+                code = main([
+                    "192.0.2.10", "--check", "--output-dir", temp_dir, "--wordlist", str(wordlist),
+                ])
 
         self.assertEqual(code, 0)
         self.assertEqual(prompt.call_count, 2)

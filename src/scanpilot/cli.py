@@ -65,6 +65,7 @@ def _build_parser() -> argparse.ArgumentParser:
             Examples:
               scanpilot 192.0.2.10
               scanpilot app.example.test --udp
+              scanpilot app.example.test --check
               scanpilot -iL targets.txt --jobs 2
               scanpilot -iL targets.txt --udp --udp-top-ports 100
         """),
@@ -81,6 +82,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     scan = parser.add_argument_group("scan options")
     scan.add_argument("--udp", action="store_true", help="Also scan selected UDP ports")
+    scan.add_argument(
+        "--check", action="store_true",
+        help="Run applicable service checks after service detection",
+    )
     scan.add_argument(
         "--udp-top-ports",
         type=int,
@@ -985,22 +990,23 @@ def main(argv: list[str] | None = None) -> int:
             target = futures[future]
             try:
                 result = future.result()
-                completed_results.append(result)
-                progress.reset(
-                    target_tasks[target], total=None, visible=True,
-                    description=f"{target}: Preparing additional service checks", status="checking",
-                )
                 _print_result(result, console)
-                _print_section(console, f"{target} | Additional Service Checks")
-                inspect_nfs = _nfs_inspector(console, progress.stop, progress.start, result.directory)
-                check_failures += _print_checks(
-                    result, args.timeout, console, errors,
-                    lambda service, action: check_progress(target, service, action),
-                    inspect_nfs,
-                    progress.stop,
-                    pending_ftp,
-                )
-                progress.start()
+                if args.check:
+                    completed_results.append(result)
+                    progress.reset(
+                        target_tasks[target], total=None, visible=True,
+                        description=f"{target}: Preparing additional service checks", status="checking",
+                    )
+                    _print_section(console, f"{target} | Additional Service Checks")
+                    inspect_nfs = _nfs_inspector(console, progress.stop, progress.start, result.directory)
+                    check_failures += _print_checks(
+                        result, args.timeout, console, errors,
+                        lambda service, action: check_progress(target, service, action),
+                        inspect_nfs,
+                        progress.stop,
+                        pending_ftp,
+                    )
+                    progress.start()
             except ScanError as exc:
                 failures += 1
                 errors.print(Text.assemble(("[-]", "red"), f" {target}: {exc}"))
@@ -1010,8 +1016,8 @@ def main(argv: list[str] | None = None) -> int:
                 if total_task is not None:
                     progress.update(total_task, advance=1, status=f"{processed_count}/{len(targets)}")
 
-    ffuf_failures = _prompt_ffuf(completed_results, args.wordlist, console, errors)
-    ftp_failures = _prompt_ftp_downloads(pending_ftp, args.timeout, console, errors)
+    ffuf_failures = _prompt_ffuf(completed_results, args.wordlist, console, errors) if args.check else 0
+    ftp_failures = _prompt_ftp_downloads(pending_ftp, args.timeout, console, errors) if args.check else 0
     discovery_error_count = discovery_errors.qsize()
     has_errors = failures or discovery_error_count or check_failures or ffuf_failures or ftp_failures
     style = "yellow" if has_errors else "green"

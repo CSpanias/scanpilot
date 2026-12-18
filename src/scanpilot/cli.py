@@ -38,6 +38,7 @@ from .scanner import (
     ServiceDetection,
     WebService,
     _web_url,
+    load_saved_scan,
     scan_target,
     target_directory_name,
 )
@@ -84,7 +85,7 @@ def _build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--udp", action="store_true", help="Also scan selected UDP ports")
     scan.add_argument(
         "--check", action="store_true",
-        help="Run applicable service checks after service detection",
+        help="Run applicable service checks after service detection; offer to reuse a previous scan interactively",
     )
     scan.add_argument(
         "--udp-top-ports",
@@ -145,6 +146,66 @@ def _new_run_directory(base: Path, label: str) -> Path:
             return run_directory
         except FileExistsError:
             suffix += 1
+
+
+def _choose_saved_scans(
+    targets: list[str], args: argparse.Namespace, console: Console, errors: Console
+) -> dict[str, ScanResult]:
+    if not args.check or not sys.stdin.isatty() or not console.is_terminal:
+        return {}
+    if not args.output_dir.exists():
+        return {}
+    try:
+        runs = []
+        for path in args.output_dir.iterdir():
+            match = re.search(r"_(\d{8}-\d{6})(?:_(\d+))?$", path.name)
+            if path.is_dir() and match:
+                runs.append((match.group(1), int(match.group(2) or 1), path))
+        runs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    except OSError as exc:
+        raise ScanError(f"Cannot search previous scans in {args.output_dir}: {exc}") from exc
+
+    selected: dict[str, ScanResult] = {}
+    for target in targets:
+        for _, _, run in runs:
+            directory = run / target_directory_name(target)
+            if not directory.is_dir() or (directory / "scan-source.txt").is_file():
+                continue
+            try:
+                saved = load_saved_scan(target, directory, args.udp, args.udp_top_ports)
+            except ScanError as exc:
+                errors.print(Text.assemble(("[!]", "yellow"), f" Cannot reuse {directory}: {exc}"))
+                continue
+            console.print(Text(
+                f"Saved scan for {target}: {directory} "
+                "(results may be stale; checks make new connections)."
+            ))
+            while True:
+                try:
+                    answer = console.input(Text("Use these results for checks? [Y/n]: ")).strip().lower()
+                except EOFError as exc:
+                    raise ScanError("Input ended while choosing whether to reuse scan results") from exc
+                if answer in {"", "y", "yes", "n", "no"}:
+                    break
+                console.print(Text("Please enter y or n.", style="yellow"))
+            if answer in {"", "y", "yes"}:
+                selected[target] = saved
+            break
+    return selected
+
+
+def _reuse_scan(saved: ScanResult, run_directory: Path, udp: bool) -> ScanResult:
+    directory = run_directory / target_directory_name(saved.target)
+    try:
+        directory.mkdir(parents=True, exist_ok=False)
+        (directory / "scan-source.txt").write_text(
+            f"Target: {saved.target}\nSaved scan evidence: {saved.directory.resolve()}\n"
+            f"Protocols: {'TCP and UDP' if udp else 'TCP'}\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        raise ScanError(f"Cannot record saved scan source in {directory}: {exc}") from exc
+    return replace(saved, directory=directory)
 
 
 def _scan_one(
@@ -874,10 +935,12 @@ def main(argv: list[str] | None = None) -> int:
     errors = Console(stderr=True)
     try:
         targets = _get_targets(args)
-        nmap_path = shutil.which(args.nmap)
-        if nmap_path is None:
-            raise ScanError(f"Nmap executable not found: {args.nmap}")
-        args.nmap = nmap_path
+        saved_scans = _choose_saved_scans(targets, args, console, errors)
+        if len(saved_scans) != len(targets):
+            nmap_path = shutil.which(args.nmap)
+            if nmap_path is None:
+                raise ScanError(f"Nmap executable not found: {args.nmap}")
+            args.nmap = nmap_path
         label = targets[0] if args.target is not None else args.targets_file.name
         run_directory = _new_run_directory(args.output_dir, label)
     except (TargetError, ScanError, OSError, ValueError) as exc:
@@ -971,21 +1034,24 @@ def main(argv: list[str] | None = None) -> int:
                     f" {target}: No discovery response; scanning with -Pn anyway",
                 ))
 
-        futures = {
-            executor.submit(
-                _scan_one,
-                target,
-                args,
-                run_directory,
-                lambda phase, target=target: announce(target, phase),
-                (lambda stage, percent, target=target: scan_progress(target, stage, percent))
-                if console.is_terminal else None,
-                lambda result, target=target: discovery_result(target, result),
-                lambda result, target=target: _print_ports(target, result, console),
-                lambda result, target=target: _print_services(target, result, console),
-            ): target
-            for target in targets
-        }
+        futures = {}
+        for target in targets:
+            if target in saved_scans:
+                future = executor.submit(_reuse_scan, saved_scans[target], run_directory, args.udp)
+            else:
+                future = executor.submit(
+                    _scan_one,
+                    target,
+                    args,
+                    run_directory,
+                    lambda phase, target=target: announce(target, phase),
+                    (lambda stage, percent, target=target: scan_progress(target, stage, percent))
+                    if console.is_terminal else None,
+                    lambda result, target=target: discovery_result(target, result),
+                    lambda result, target=target: _print_ports(target, result, console),
+                    lambda result, target=target: _print_services(target, result, console),
+                )
+            futures[future] = target
         for future in concurrent.futures.as_completed(futures):
             target = futures[future]
             try:

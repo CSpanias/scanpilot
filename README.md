@@ -8,7 +8,7 @@ ScanPilot is an orchestration and evidence tool, not a general-purpose exploitat
 
 - Python 3.10 or later
 - [uv](https://docs.astral.sh/uv/)
-- Nmap installed and available on `PATH`
+- Nmap installed and available on `PATH` when a fresh scan is needed
 - Root/raw-socket privileges may be needed for UDP scans
 - Optional with `--check`: ffuf and a web-content wordlist, for prompted web enumeration
 - For service checks: `whatweb`, `showmount`, `rpcinfo`, `dig`, `smbclient`, `redis-cli` and GNU `wget` as applicable
@@ -42,7 +42,7 @@ Run `scanpilot --help` for grouped options, defaults and examples. Terminal outp
 | Option | Default | Description |
 | --- | --- | --- |
 | `-iL`, `--targets-file` | — | Read targets from a file instead of one positional target. |
-| `--check` | Off | Run applicable service checks after service detection, including their existing optional prompts. |
+| `--check` | Off | Run applicable service checks, optionally reusing a previous scan interactively. |
 | `--udp` | Off | Scan the top 100 UDP ports by default, not all ports. |
 | `--udp-top-ports` | `100` | UDP port count when enabled: `20`, `100` or `1000`. |
 | `--jobs` | `1` | Number of targets scanned concurrently, from `1` to `4`; higher values increase load. |
@@ -75,6 +75,8 @@ For each target, ScanPilot:
 8. With `--check`, after service checks and web enumeration finish, offers optional recursive downloads for successful FTP logins.
 
 By default, ScanPilot stops after port scanning and service detection. Pass `--check` to run the additional service checks and their existing follow-ups. The terminal shows per-target scan phases and concise results for automated service checks. Interactive progress bars show Nmap's reported percentage for its current scan task, not an estimate of the entire target; phases without a percentage remain indeterminate. Multiple targets also have a separate processed-target counter. A red dot marks information found automatically, a green check marks a negative result, and a yellow exclamation mark indicates a skipped or failed check requiring attention. Checks include WhatWeb technology fingerprints; FTP logins using `anonymous` and, if rejected, `ftp`; NFS exports; registered RPC services; DNS root SOA queries; SMB share listing with an empty username and password; and unauthenticated Redis PING. SMB is checked separately on each detected SMB TCP port; the server may map empty credentials to a guest account. NFS and RPC checks run once per host. SSH and database logins requiring credentials, FTPS and unsupported services are omitted from the additional-checks display and recorded as skipped in `service-checks.txt`. Full tool output is saved in that file in the target's evidence folder. Missing tools, failures, timeouts and unrecognized output are reported explicitly and result in a nonzero exit status.
+
+When `--check` is used interactively, ScanPilot searches the current `--output-dir` for the newest complete scan for each target and offers to reuse it. Press Enter to reuse it, or enter `n` to scan again. With `--udp`, the saved scan must also cover at least the requested number of UDP ports; without `--udp`, only its TCP results are used. Invalid or incomplete saved results are reported and skipped. In non-interactive mode, ScanPilot always performs a fresh scan. Reused results may be stale, and checks still make new connections. The new run keeps its own check evidence and a `scan-source.txt` pointing to the original evidence; the original scan is not overwritten. Nmap is not required if all targets reuse saved results.
 
 With `--check`, when Nmap cannot identify an open service, ScanPilot tries its existing checks for standard FTP (21/tcp), DNS (53/tcp and udp), HTTP (80, 8008 and 8080/tcp), HTTPS (443 and 8443/tcp), RPC (111/tcp and udp), SMB (139 and 445/tcp), NFS (2049/tcp and udp) and Redis (6379/tcp) ports. These are labelled as unconfirmed port hints, not fingerprints; a positively identified service takes precedence. HTTP port hints run the technology check but do not trigger ffuf prompts. Successful SMB2 host scripts also provide host-level SMB evidence, but do not identify which port responded.
 

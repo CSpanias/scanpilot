@@ -15,9 +15,160 @@ from scanpilot.cli import (
 )
 from scanpilot.scanner import (
     DetectedService, HostDiscovery, NmapScript, PortDiscovery, ScanError, ScanResult,
-    ServiceDetection, ServiceObservation,
+    ServiceDetection, ServiceObservation, WebService, load_saved_scan,
 )
 from scanpilot.service_checks import ServiceCheck
+
+
+def _saved_xml(target: str, protocol: str, count: int, ports: str, services: str = "") -> str:
+    options = "-sC -sV " if services else ""
+    return (
+        f'<nmaprun args="nmap {options}{target}"><scaninfo protocol="{protocol}" '
+        f'numservices="{count}" services="{services}"/>'
+        f'<host><ports>{ports}</ports></host>'
+        '<runstats><finished exit="success"/></runstats></nmaprun>'
+    )
+
+
+def _saved_scan(base: Path, run: str, target: str = "192.0.2.10", udp: bool = False) -> Path:
+    directory = base / run / target
+    directory.mkdir(parents=True)
+    tcp = '<port protocol="tcp" portid="80"><state state="open"/><service name="http" method="probed"/></port>'
+    (directory / "tcp-ports.xml").write_text(_saved_xml(target, "tcp", 65535, tcp), encoding="utf-8")
+    (directory / "tcp-services.xml").write_text(_saved_xml(target, "tcp", 1, tcp, "80"), encoding="utf-8")
+    if udp:
+        udp_ports = (
+            '<port protocol="udp" portid="53"><state state="open"/><service name="domain" method="probed"/></port>'
+            '<port protocol="udp" portid="161"><state state="open|filtered"/></port>'
+        )
+        (directory / "udp-ports.xml").write_text(_saved_xml(target, "udp", 100, udp_ports), encoding="utf-8")
+        (directory / "udp-services.xml").write_text(_saved_xml(target, "udp", 1, udp_ports, "53"), encoding="utf-8")
+    return directory
+
+
+class SavedScanTests(unittest.TestCase):
+    def test_loads_saved_services_and_enforces_requested_udp_coverage(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            directory = _saved_scan(Path(temp_dir), "run_20261205-120000", udp=True)
+            result = load_saved_scan("192.0.2.10", directory, True, 100)
+            self.assertEqual(result.tcp_open, (80,))
+            self.assertEqual(result.udp_open, (53,))
+            self.assertEqual(result.udp_ambiguous, (161,))
+            self.assertEqual(result.web_services, (WebService(80, "http"),))
+            self.assertIn(DetectedService(53, "udp", "domain"), result.services)
+            self.assertEqual(load_saved_scan("192.0.2.10", directory, False, 100).udp_open, ())
+            with self.assertRaisesRegex(ScanError, "Insufficient scan coverage"):
+                load_saved_scan("192.0.2.10", directory, True, 1000)
+
+    def test_rejects_missing_incomplete_and_wrong_target_xml(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            directory = _saved_scan(Path(temp_dir), "run_20261205-120000")
+            service_xml = directory / "tcp-services.xml"
+            original = service_xml.read_text(encoding="utf-8")
+            for xml in (
+                original.replace("192.0.2.10", "192.0.2.11"),
+                original.replace('exit="success"', 'exit="error"'),
+                original.replace('services="80"', 'services="81"'),
+                original.replace("-sC ", ""),
+                "<nmaprun>",
+            ):
+                service_xml.write_text(xml, encoding="utf-8")
+                with self.subTest(xml=xml), self.assertRaises(ScanError):
+                    load_saved_scan("192.0.2.10", directory, False, 100)
+            service_xml.unlink()
+            with self.assertRaises(ScanError):
+                load_saved_scan("192.0.2.10", directory, False, 100)
+
+    def test_default_reuses_latest_complete_scan_without_nmap_or_overwriting_evidence(self) -> None:
+        output, error = io.StringIO(), io.StringIO()
+        console = Console(file=output, force_terminal=True, width=160)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            base = Path(temp_dir)
+            older = _saved_scan(base, "run_20261205-120000", udp=True)
+            newest = _saved_scan(base, "run_20261205-130000", udp=True)
+            invalid = _saved_scan(base, "run_20261205-140000", udp=True)
+            (invalid / "udp-services.xml").unlink()
+            (newest / "service-checks.txt").write_text("original evidence", encoding="utf-8")
+            with (
+                patch("scanpilot.cli.Console", side_effect=[console, Console(file=error)]),
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", return_value="") as prompt,
+                patch("scanpilot.cli.shutil.which", return_value=None) as which,
+                patch("scanpilot.cli.scan_target") as scan,
+                patch("scanpilot.cli.run_service_checks", return_value=()) as checks,
+                patch("scanpilot.cli._prompt_ffuf", return_value=0) as ffuf,
+                patch("scanpilot.cli._prompt_ftp_downloads", return_value=0),
+            ):
+                code = main(["192.0.2.10", "--check", "--udp", "--output-dir", str(base)])
+            self.assertEqual(code, 0)
+            which.assert_not_called()
+            scan.assert_not_called()
+            prompt.assert_called_once()
+            result = checks.call_args.args[0]
+            self.assertEqual(result.udp_open, (53,))
+            self.assertEqual(ffuf.call_args.args[0][0].web_services, (WebService(80, "http"),))
+            self.assertIn(str(newest.resolve()), (result.directory / "scan-source.txt").read_text())
+            self.assertEqual((newest / "service-checks.txt").read_text(), "original evidence")
+            self.assertNotEqual(result.directory, older)
+            self.assertIn("may be stale", output.getvalue())
+            self.assertIn("Cannot reuse", error.getvalue())
+
+    def test_declining_or_noninteractive_runs_fresh_scan(self) -> None:
+        for interactive in (True, False):
+            with self.subTest(interactive=interactive), tempfile.TemporaryDirectory(
+                dir=Path(__file__).parent
+            ) as temp_dir:
+                base = Path(temp_dir)
+                _saved_scan(base, "run_20261205-120000")
+                console = Console(file=io.StringIO(), force_terminal=interactive)
+
+                def fake_scan(*, target, directory, **kwargs):
+                    directory.mkdir(parents=True)
+                    return ScanResult(target, directory, (), (), ())
+
+                with (
+                    patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
+                    patch("scanpilot.cli.sys.stdin.isatty", return_value=interactive),
+                    patch.object(console, "input", return_value="n") as prompt,
+                    patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                    patch("scanpilot.cli.scan_target", side_effect=fake_scan) as scan,
+                    patch("scanpilot.cli.run_service_checks", return_value=()),
+                    patch("scanpilot.cli._prompt_ffuf", return_value=0),
+                    patch("scanpilot.cli._prompt_ftp_downloads", return_value=0),
+                ):
+                    code = main(["192.0.2.10", "--check", "--output-dir", str(base)])
+                self.assertEqual(code, 0)
+                self.assertEqual(prompt.call_count, int(interactive))
+                scan.assert_called_once()
+
+    def test_multi_target_run_can_reuse_one_and_scan_another(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True, width=160)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            base = Path(temp_dir)
+            _saved_scan(base, "run_20261205-120000")
+            targets = base / "targets.txt"
+            targets.write_text("192.0.2.10\n192.0.2.11\n", encoding="utf-8")
+
+            def fake_scan(*, target, directory, **kwargs):
+                directory.mkdir(parents=True)
+                return ScanResult(target, directory, (), (), ())
+
+            with (
+                patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", return_value=""),
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan) as scan,
+                patch("scanpilot.cli.run_service_checks", return_value=()) as checks,
+                patch("scanpilot.cli._prompt_ffuf", return_value=0),
+                patch("scanpilot.cli._prompt_ftp_downloads", return_value=0),
+            ):
+                code = main(["-iL", str(targets), "--check", "--jobs", "2", "--output-dir", str(base)])
+            self.assertEqual(code, 0)
+            self.assertEqual(scan.call_args.kwargs["target"], "192.0.2.11")
+            self.assertEqual({call.args[0].target for call in checks.call_args_list}, {
+                "192.0.2.10", "192.0.2.11",
+            })
 
 
 class ConsoleOutputTests(unittest.TestCase):

@@ -325,6 +325,76 @@ def _web_services(services: tuple[DetectedService, ...]) -> tuple[WebService, ..
     return tuple(sorted(web, key=lambda service: (service.port, service.scheme)))
 
 
+def load_saved_scan(
+    target: str, directory: Path, udp: bool, udp_top_ports: int
+) -> ScanResult:
+    def validate_xml(
+        path: Path, protocol: str, minimum_ports: int = 0,
+        expected_ports: tuple[int, ...] | None = None,
+    ) -> None:
+        try:
+            root = ET.parse(path).getroot()
+        except (OSError, ET.ParseError) as exc:
+            raise ScanError(f"Cannot read saved Nmap XML {path}: {exc}") from exc
+        args = root.get("args", "").rsplit(maxsplit=1)
+        finished = root.find("./runstats/finished")
+        scaninfo = root.find(f"./scaninfo[@protocol='{protocol}']")
+        if (
+            root.tag != "nmaprun" or not args or args[-1] != target
+            or finished is None or finished.get("exit") != "success"
+            or len(root.findall("./host")) != 1 or scaninfo is None
+        ):
+            raise ScanError(f"Saved Nmap XML is incomplete or does not match {target}: {path}")
+        try:
+            count = int(scaninfo.attrib["numservices"])
+        except (KeyError, ValueError) as exc:
+            raise ScanError(f"Invalid scan coverage in {path}") from exc
+        if count < minimum_ports:
+            raise ScanError(f"Insufficient scan coverage in {path}")
+        if expected_ports is not None:
+            if not {"-sC", "-sV"}.issubset(root.get("args", "").split()):
+                raise ScanError(f"Saved service scan lacks scripts or version detection: {path}")
+            scanned: set[int] = set()
+            for entry in scaninfo.get("services", "").split(","):
+                match = re.fullmatch(r"(\d+)(?:-(\d+))?", entry)
+                if match is None:
+                    raise ScanError(f"Invalid service scan coverage in {path}")
+                start = int(match.group(1))
+                end = int(match.group(2) or start)
+                if start < 1 or end > 65535 or start > end:
+                    raise ScanError(f"Invalid service scan coverage in {path}")
+                scanned.update(range(start, end + 1))
+            if scanned != set(expected_ports) or count != len(scanned):
+                raise ScanError(f"Service scan ports do not match discovery in {path}")
+
+    validate_xml(directory / "tcp-ports.xml", "tcp", 65535)
+    tcp_open, _ = _read_ports(directory / "tcp-ports.xml", "tcp")
+    tcp_services: tuple[DetectedService, ...] = ()
+    if tcp_open:
+        validate_xml(directory / "tcp-services.xml", "tcp", len(tcp_open), tcp_open)
+        tcp_services = _read_services(directory / "tcp-services.xml", "tcp")
+
+    udp_open: tuple[int, ...] = ()
+    udp_ambiguous: tuple[int, ...] = ()
+    udp_services: tuple[DetectedService, ...] = ()
+    if udp:
+        validate_xml(directory / "udp-ports.xml", "udp", udp_top_ports)
+        udp_open, udp_ambiguous = _read_ports(directory / "udp-ports.xml", "udp")
+        if udp_open:
+            validate_xml(directory / "udp-services.xml", "udp", len(udp_open), udp_open)
+            udp_services = _read_services(directory / "udp-services.xml", "udp")
+
+    return ScanResult(
+        target=target,
+        directory=directory,
+        tcp_open=tcp_open,
+        udp_open=udp_open,
+        udp_ambiguous=udp_ambiguous,
+        web_services=_web_services(tcp_services),
+        services=(*tcp_services, *udp_services),
+    )
+
+
 def _run_nmap(
     *,
     nmap: str,

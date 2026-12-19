@@ -316,6 +316,32 @@ class ConsoleOutputTests(unittest.TestCase):
                 if expected:
                     self.assertEqual(command.call_args.args[3][1], expected)
 
+    def test_fierce_prompt_has_blank_lines_before_and_after(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=True, no_color=True, width=200)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult(
+                "192.0.2.53", Path(temp_dir), (53,), (), (), (),
+                (DetectedService(53, "tcp", "domain"),), ("friendzone.red",),
+            )
+
+            def answer(prompt):
+                console.print(prompt)
+                return ""
+
+            with (
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=answer),
+                patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.53", 0))]),
+                patch("scanpilot.cli._command_check", return_value=ServiceCheck(
+                    "DNS", "Fierce enumeration", "success", "Zone: success",
+                )),
+            ):
+                self.assertEqual(_prompt_fierce([result], 30, console, Console(file=io.StringIO())), 0)
+        text = output.getvalue()
+        self.assertIn("(not verified DNS zones).\n\nDomain for Fierce", text)
+        self.assertIn("(Enter to use, - to skip): \n\n[*] 192.0.2.53:", text)
+
     def test_fierce_skip_and_failure_paths(self) -> None:
         for mode in ("noninteractive", "declined", "nonstandard", "failure", "unrecognized"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
@@ -490,6 +516,102 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertNotIn("ssh-hostkey", text)
         self.assertNotIn("fa:80:a9:b2", text)
         self.assertEqual(detection.services[0].scripts[0].output, "3072 fa:80:a9:b2 (RSA)")
+
+    def test_version_table_summarizes_friendzone_script_output(self) -> None:
+        output = io.StringIO()
+        services = (
+            ServiceObservation(
+                DetectedService(53, "tcp", "domain"), "ISC BIND 9.11.3-1ubuntu1.2 Ubuntu Linux",
+                (NmapScript("dns-nsid", "bind.version: 9.11.3-1ubuntu1.2-Ubuntu"),),
+            ),
+            ServiceObservation(
+                DetectedService(443, "tcp", "http", tls=True), "Apache httpd 2.4.29 (Ubuntu)",
+                (
+                    NmapScript("http-server-header", "Apache/2.4.29 (Ubuntu)"),
+                    NmapScript("tls-alpn", "\n  http/1.1"),
+                    NmapScript("ssl-date", "TLS randomness does not represent time"),
+                    NmapScript(
+                        "ssl-cert",
+                        "Subject: commonName=friendzone.red/organizationName=CODERED\n"
+                        "Subject Alternative Name: DNS:friendzone.red, DNS:*.friendzone.red\n"
+                        "Not valid before: 2018-10-05T21:02:30\n"
+                        "Not valid after: 2018-11-04T21:02:30",
+                    ),
+                    NmapScript("http-title", "404 Not Found"),
+                ),
+            ),
+        )
+        scripts = (
+            NmapScript("clock-skew", "mean: -8h15m58s, deviation: 1h09m16s, median: -7h35m59s"),
+            NmapScript(
+                "smb-security-mode",
+                "account_used: guest\nauthentication_level: user\n"
+                "challenge_response: supported\nmessage_signing: disabled (dangerous, but default)",
+            ),
+            NmapScript("smb2-security-mode", "3:1:1:\n  Message signing enabled but not required"),
+            NmapScript("smb2-time", "date: 2026-12-19T11:44:22\nstart_date: N/A"),
+            NmapScript("nbstat", "NetBIOS name: FRIENDZONE, NetBIOS user: <unknown>, NetBIOS MAC: <unknown> (unknown)"),
+            NmapScript(
+                "smb-os-discovery",
+                "OS: Windows 6.1 (Samba 4.7.6-Ubuntu)\nComputer name: friendzone\n"
+                "Domain name: \x00\nFQDN: friendzone\nSystem time: 2026-12-19T13:44:22+02:00",
+            ),
+        )
+        _print_services("friendzone", ServiceDetection("tcp", services, scripts), Console(file=output, width=220))
+        text = output.getvalue()
+        for expected in (
+            "ISC BIND 9.11.3", "Apache httpd 2.4.29", "CN: friendzone.red",
+            "*.friendzone.red", "2018-10-05T21:02:30", "2018-11-04T21:02:30",
+            "404 Not Found", "-8h15m58s", "1h09m16s", "Signing: disabled",
+            "Message signing enabled but not required", "OS: Windows 6.1", "Computer name: friendzone",
+            "NetBIOS name: FRIENDZONE",
+            "tcp-services.nmap / .xml",
+        ):
+            self.assertIn(expected, text)
+        for omitted in (
+            "Script: dns-nsid", "Script: http-server-header", "Script: tls-alpn",
+            "Script: ssl-date", "Script: smb2-time", "organizationName=CODERED",
+            "challenge_response", "System time:", "median:", "NetBIOS user: <unknown>", "FQDN: friendzone",
+        ):
+            self.assertNotIn(omitted, text)
+        self.assertIn("organizationName=CODERED", services[1].scripts[3].output)
+
+    def test_version_table_keeps_nonduplicate_and_unrecognized_script_output(self) -> None:
+        output = io.StringIO()
+        service = ServiceObservation(
+            DetectedService(443, "tcp", "http"), "nginx 1.24",
+            (
+                NmapScript("http-server-header", "Apache/2.4.29 (Ubuntu)"),
+                NmapScript("dns-nsid", "bind.version: 9.11\nid.server: dns1"),
+                NmapScript("tls-alpn", "h2\nhttp/1.1"),
+                NmapScript("ssl-cert", "ERROR: Script execution failed"),
+            ),
+        )
+        scripts = (
+            NmapScript("clock-skew", "Unable to calculate skew"),
+            NmapScript("smb2-time", "ERROR: Script execution failed"),
+        )
+        _print_services("host", ServiceDetection("tcp", (service,), scripts), Console(file=output, width=200))
+        text = output.getvalue()
+        for expected in (
+            "Apache/2.4.29", "id.server: dns1", "h2 http/1.1",
+            "ERROR: Script execution failed", "Unable to calculate skew",
+            "Script: smb2-time",
+        ):
+            self.assertIn(expected, text)
+
+    def test_long_certificate_keeps_validity_visible(self) -> None:
+        output = io.StringIO()
+        names = ", ".join(f"DNS:host{i}.example.test" for i in range(50))
+        cert = NmapScript(
+            "ssl-cert", f"Subject: commonName=example.test\nSubject Alternative Name: {names}\n"
+            "Not valid before: 2020-01-01T00:00:00\nNot valid after: 2021-01-01T00:00:00",
+        )
+        service = ServiceObservation(DetectedService(443, "tcp", "http"), scripts=(cert,))
+        _print_services("host", ServiceDetection("tcp", (service,)), Console(file=output, width=220))
+        self.assertIn("2020-01-01T00:00:00", output.getvalue())
+        self.assertIn("2021-01-01T00:00:00", output.getvalue())
+        self.assertIn("host0.example.test", output.getvalue())
 
     def test_complete_output_has_no_duplicate_blank_lines(self) -> None:
         output = io.StringIO()

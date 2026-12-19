@@ -34,6 +34,7 @@ from . import __version__
 from .scanner import (
     DetectedService,
     HostDiscovery,
+    NmapScript,
     PortDiscovery,
     ScanError,
     ScanResult,
@@ -128,6 +129,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _print_section(console: Console, title: str) -> None:
     console.print(Text(f"\n[{title}]\n", style="bold cyan"))
+
+
+def _prompt_input(console: Console, prompt: str) -> str:
+    try:
+        return console.input(Text(prompt))
+    finally:
+        console.print()
 
 
 def _get_targets(args: argparse.Namespace) -> list[str]:
@@ -297,6 +305,96 @@ def _print_ports(target: str, discovery: PortDiscovery, console: Console) -> Non
     console.print(Group(*parts))
 
 
+def _script_summary(script: NmapScript, version: str = "") -> str | None:
+    output = script.output.strip()
+    if script.name == "ssh-hostkey":
+        return None
+    if re.search(r"(?im)^[ \t]*ERROR(?:\b|:)", output):
+        return output
+    if script.name == "http-server-header" and len(output.splitlines()) == 1:
+        header_tokens = set(re.findall(r"[a-z0-9.]+", output.lower()))
+        version_tokens = set(re.findall(r"[a-z0-9.]+", version.lower()))
+        if header_tokens and header_tokens <= version_tokens:
+            return None
+    if script.name == "dns-nsid":
+        match = re.fullmatch(r"bind\.version:\s*(\S+)", output, re.IGNORECASE)
+        detected = re.search(r"\b\d[\w.+~-]*", version)
+        if match and detected:
+            reported, known = match.group(1).lower(), detected.group().lower()
+            if reported == known or reported.startswith(f"{known}-"):
+                return None
+    if script.name == "ssl-date" and output == "TLS randomness does not represent time":
+        return None
+    if script.name == "tls-alpn" and output == "http/1.1":
+        return None
+    if script.name == "ssl-cert":
+        parts = []
+        common_name = re.search(r"\bcommonName=([^/\r\n,]+)", output, re.IGNORECASE)
+        if common_name:
+            parts.append(f"CN: {_compact_output(common_name.group(1), 80)}")
+        for label in ("Not valid before", "Not valid after"):
+            match = re.search(rf"\b{label}:\s*(\S+)", output, re.IGNORECASE)
+            if match:
+                parts.append(f"{label}: {match.group(1)}")
+        names = re.findall(r"\bDNS:([^,\s]+)", output, re.IGNORECASE)
+        if names:
+            parts.append(f"DNS: {_compact_output(', '.join(names), 80)}")
+        if parts:
+            return "; ".join(parts)
+    if script.name == "clock-skew":
+        mean = re.search(r"\bmean:\s*([^,\r\n]+)", output, re.IGNORECASE)
+        deviation = re.search(r"\bdeviation:\s*([^,\r\n]+)", output, re.IGNORECASE)
+        if mean:
+            return f"Mean: {mean.group(1).strip()}" + (
+                f"; deviation: {deviation.group(1).strip()}" if deviation else ""
+            )
+    if script.name == "smb-security-mode":
+        parts = []
+        for key, label in (
+            ("account_used", "Account"),
+            ("authentication_level", "Authentication"),
+            ("message_signing", "Signing"),
+        ):
+            match = re.search(rf"(?im)^[ \t]*{key}:[ \t]*([^\r\n]+)", output)
+            if match:
+                parts.append(f"{label}: {match.group(1).strip()}")
+        if parts:
+            return "; ".join(parts)
+    if script.name == "nbstat":
+        parts = []
+        for key in ("NetBIOS name", "NetBIOS user", "NetBIOS MAC"):
+            match = re.search(rf"(?i)\b{key}:[ \t]*([^,\r\n]+)", output)
+            if match:
+                value = match.group(1).strip()
+                if value and not value.lower().startswith("<unknown>"):
+                    parts.append(f"{key}: {value}")
+        if parts:
+            return "; ".join(parts)
+    if script.name == "smb-os-discovery":
+        parts = []
+        computer_name = None
+        for key in ("OS", "Computer name", "Domain name", "FQDN"):
+            match = re.search(rf"(?im)^[ \t]*{key}:[ \t]*([^\r\n]*)", output)
+            if match:
+                value = match.group(1).strip().strip("\x00").strip()
+                if value and value.lower() != "<unknown>":
+                    if key == "FQDN" and computer_name and value.casefold() == computer_name.casefold():
+                        continue
+                    parts.append(f"{key}: {value}")
+                    if key == "Computer name":
+                        computer_name = value
+        if parts:
+            return "; ".join(parts)
+    if script.name == "smb2-time":
+        lines = output.splitlines()
+        if lines and all(re.fullmatch(
+            r"\s*(?:date|start_date):\s*(?:\d{4}-\d\d-\d\dT\S+|N/A)\s*", line,
+            re.IGNORECASE,
+        ) for line in lines):
+            return None
+    return output
+
+
 def _print_services(target: str, detection: ServiceDetection, console: Console) -> None:
     protocol = detection.protocol.upper()
     heading = Text(f"\n[{target} | {protocol} Version and Default Scripts]\n", style="bold cyan")
@@ -326,11 +424,12 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
             Text(_compact_output(item.version) or "-"),
         )
         for script in item.scripts:
-            if script.name == "ssh-hostkey":
+            summary = _script_summary(script, item.version)
+            if summary is None:
                 continue
             table.add_row(
                 "", Text(f"Script: {_compact_output(script.name)}"),
-                Text(_compact_output(script.output) or "(no output)"),
+                Text(_compact_output(summary) or "(no output)"),
             )
     for port in detection.missing_ports:
         if port == 111:
@@ -341,13 +440,16 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
             Text("Not reported open in service scan", style="yellow"),
         )
     for script in detection.host_scripts:
+        summary = _script_summary(script)
+        if summary is None:
+            continue
         table.add_row(
             "Host", Text(f"Script: {_compact_output(script.name)}"),
-            Text(_compact_output(script.output) or "(no output)"),
+            Text(_compact_output(summary) or "(no output)"),
         )
     notes = [
         Text(
-            f"Script output may be abbreviated; full output: "
+            f"Script output may be abbreviated, summarized or omitted; full output: "
             f"{detection.protocol}-services.nmap / .xml",
             style="dim",
         )
@@ -638,7 +740,8 @@ def _prompt_fierce(
                     "(Enter to use, - to skip): " if suggestion else
                     f"Domain for Fierce on {result.target} (Enter to skip): "
                 )
-                domain = console.input(Text(prompt)).strip()
+                console.print()
+                domain = _prompt_input(console, prompt).strip()
             except EOFError:
                 errors.print(Text.assemble(("[-]", "red"), " Input ended; DNS enumeration skipped."))
                 return failures + 1
@@ -992,7 +1095,7 @@ def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, er
             url = _web_url(result.target, service)
             while True:
                 try:
-                    answer = console.input(Text(f"Run ffuf against {url}? [y/N]: ")).strip().lower()
+                    answer = _prompt_input(console, f"Run ffuf against {url}? [y/N]: ").strip().lower()
                 except EOFError:
                     errors.print(Text.assemble(("[-]", "red"), " Input ended; remaining ffuf prompts skipped."))
                     failures += 1
@@ -1001,6 +1104,7 @@ def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, er
                 if answer in {"", "n", "no", "y", "yes"}:
                     break
                 console.print(Text("Please enter y or n.", style="yellow"))
+                console.print()
             if answer is None:
                 break
             if answer not in {"y", "yes"}:
@@ -1008,9 +1112,9 @@ def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, er
             selected = wordlist
             while True:
                 try:
-                    path = console.input(Text(
+                    path = _prompt_input(console,
                         f"Wordlist [{selected}] (Enter to use, path to change, - to skip): "
-                    )).strip()
+                    ).strip()
                 except EOFError:
                     errors.print(Text.assemble(("[-]", "red"), " Input ended; remaining ffuf prompts skipped."))
                     failures += 1
@@ -1018,18 +1122,22 @@ def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, er
                     break
                 if path == "-":
                     console.print(Text.assemble(("[!]", "yellow"), " ffuf scan skipped."))
+                    console.print()
                     break
                 if path:
                     try:
                         selected = Path(path).expanduser()
                     except (RuntimeError, ValueError) as exc:
                         errors.print(Text.assemble(("[-]", "red"), f" Invalid wordlist path: {exc}"))
+                        console.print()
                         continue
                 if selected.is_file():
                     pending[executor.submit(_run_ffuf, result, service, selected)] = (result, service)
                     console.print(Text.assemble(("[*]", "cyan"), f" ffuf queued for {url}"))
+                    console.print()
                     break
                 errors.print(Text.assemble(("[!]", "yellow"), f" Wordlist not found: {selected}"))
+                console.print()
             if path is None:
                 break
 

@@ -36,6 +36,39 @@ class FfufTests(unittest.TestCase):
         self.assertIn("\n\nRun ffuf against http://cap:80?", text)
         self.assertNotIn("\n\n\n", text)
 
+    def test_prompts_and_queued_messages_have_blank_lines(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=True, no_color=True, width=200)
+        result = ScanResult(
+            "cap", Path("test"), (80, 443), (), (),
+            (WebService(80, "http"), WebService(443, "https")),
+        )
+        responses = iter(("y", "", "n"))
+
+        def answer(prompt):
+            response = next(responses)
+            console.print(prompt, end="")
+            console.print(response)
+            return response
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            wordlist = Path(temp_dir) / "words.txt"
+            wordlist.write_text("test\n", encoding="utf-8")
+            with (
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=answer),
+                patch("scanpilot.cli._run_ffuf", return_value=Path("result.json")),
+                patch("scanpilot.cli._ffuf_results", return_value=[]),
+                patch("scanpilot.cli._ffuf_request_errors", return_value=0),
+            ):
+                failures = _prompt_ffuf([result], wordlist, console, Console(file=io.StringIO()))
+        text = output.getvalue()
+        self.assertEqual(failures, 0)
+        self.assertIn("Run ffuf against http://cap:80? [y/N]: y\n\nWordlist [", text)
+        self.assertIn("(Enter to use, path to change, - to skip): \n\n[*] ffuf queued", text)
+        self.assertIn("ffuf queued for http://cap:80\n\nRun ffuf against https://cap:443?", text)
+        self.assertNotIn("\n\n\n", text)
+
     def test_ffuf_skips_winrm_port_but_prompts_for_other_http_services(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
         console = Console(file=stdout, force_terminal=True, no_color=True)

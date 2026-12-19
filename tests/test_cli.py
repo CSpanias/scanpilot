@@ -12,7 +12,8 @@ from rich.console import Console
 
 from scanpilot import __version__
 from scanpilot.cli import (
-    _add_hosts_entry, _build_parser, _fierce_subdomains, _new_run_directory, _prepare_subdomains,
+    _add_hosts_entry, _axfr_subdomains, _build_parser, _direct_axfr, _fierce_subdomains,
+    _new_run_directory, _prepare_subdomains,
     _print_checks, _print_ports, _print_services, _prompt_fierce, _prompt_ftp_downloads, main,
 )
 from scanpilot.scanner import (
@@ -20,6 +21,20 @@ from scanpilot.scanner import (
     ServiceDetection, ServiceObservation, WebService, load_saved_scan,
 )
 from scanpilot.service_checks import ServiceCheck
+
+
+AXFR_OUTPUT = """\
+; <<>> DiG <<>> axfr @10.129.1.107 friendzone.red
+friendzone.red. 604800 IN SOA localhost. root.localhost. 2 604800 86400 2419200 604800
+friendzone.red. 604800 IN AAAA ::1
+friendzone.red. 604800 IN NS localhost.
+friendzone.red. 604800 IN A 127.0.0.1
+administrator1.friendzone.red. 604800 IN A 127.0.0.1
+hr.friendzone.red. 604800 IN A 127.0.0.1
+uploads.friendzone.red. 604800 IN A 127.0.0.1
+friendzone.red. 604800 IN SOA localhost. root.localhost. 2 604800 86400 2419200 604800
+;; XFR size: 8 records (messages 1, bytes 289)
+"""
 
 
 def _saved_xml(target: str, protocol: str, count: int, ports: str, services: str = "") -> str:
@@ -107,6 +122,7 @@ class SavedScanTests(unittest.TestCase):
                 patch("scanpilot.cli.scan_target") as scan,
                 patch("scanpilot.cli.run_service_checks", return_value=()),
                 patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.10", 0))]),
+                patch("scanpilot.cli._direct_axfr", return_value=((), 0)),
                 patch("scanpilot.cli._command_check", return_value=ServiceCheck(
                     "DNS", "Fierce enumeration", "success", "Zone: success",
                 )) as fierce,
@@ -233,6 +249,74 @@ class SavedScanTests(unittest.TestCase):
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_axfr_extracts_friendzone_address_records_and_deduplicates(self) -> None:
+        output = AXFR_OUTPUT.replace(
+            "uploads.friendzone.red. 604800 IN A 127.0.0.1",
+            "uploads.friendzone.red. 604800 IN A 127.0.0.1\n"
+            "hr.friendzone.red. 604800 IN AAAA ::1\n"
+            "*.friendzone.red. 604800 IN A 127.0.0.1",
+        ).replace("XFR size: 8 records", "XFR size: 10 records")
+        found, rejected = _axfr_subdomains(output, "friendzone.red")
+        self.assertEqual(found, (
+            ("administrator1.friendzone.red", "127.0.0.1"),
+            ("hr.friendzone.red", "127.0.0.1"),
+            ("uploads.friendzone.red", "127.0.0.1"),
+        ))
+        self.assertEqual(len(rejected), 1)
+
+    def test_axfr_rejects_incomplete_inconsistent_and_invalid_transfers(self) -> None:
+        for output in (
+            AXFR_OUTPUT.replace(";; XFR size: 8 records (messages 1, bytes 289)", ""),
+            AXFR_OUTPUT.replace("localhost. root.localhost. 2 604800", "localhost. root.localhost. 3 604800", 1),
+            AXFR_OUTPUT.replace("uploads.friendzone.red. 604800 IN A 127.0.0.1", "uploads.friendzone.red. 604800 IN A ::1"),
+            AXFR_OUTPUT.replace("administrator1.friendzone.red. 604800 IN A 127.0.0.1", "malformed output"),
+        ):
+            with self.subTest(output=output), self.assertRaises(ScanError):
+                _axfr_subdomains(output, "friendzone.red")
+
+    def test_direct_axfr_invokes_dig_and_preserves_full_evidence(self) -> None:
+        output, error = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("friendzone", Path(temp_dir), (53,), (), ())
+            with patch("scanpilot.cli._command_check", return_value=ServiceCheck(
+                "DNS", "Direct zone transfer", "success", AXFR_OUTPUT,
+            )) as command:
+                found, failures = _direct_axfr(
+                    result, "10.129.1.107", "friendzone.red", 1200, Console(file=output), Console(file=error)
+                )
+            command.assert_called_once_with(
+                "DNS", "Direct zone transfer", "dig",
+                ["-r", "@10.129.1.107", "-p", "53", "friendzone.red", "AXFR", "+tries=1"], 15,
+            )
+            self.assertEqual(len(found), 3)
+            self.assertEqual(failures, 0)
+            self.assertIn(AXFR_OUTPUT, (Path(temp_dir) / "axfr-friendzone.red.txt").read_text())
+            self.assertIn("Direct zone transfer succeeded", output.getvalue())
+
+    def test_direct_axfr_reports_refused_and_inconclusive_results(self) -> None:
+        cases = (
+            ("error", "dig exited with status 9.\n;; ->>HEADER<<- status: REFUSED", 0, "not completed"),
+            ("error", "dig timed out after 15 seconds.", 1, "failed or was inconclusive"),
+            ("success", "; Transfer failed.", 1, "complete transfer"),
+            ("success", AXFR_OUTPUT.replace(";; XFR size:", ";; incomplete:"), 1, "complete transfer"),
+        )
+        for status, details, expected, message in cases:
+            with self.subTest(status=status, details=details), tempfile.TemporaryDirectory(
+                dir=Path(__file__).parent
+            ) as temp_dir:
+                output, error = io.StringIO(), io.StringIO()
+                result = ScanResult("friendzone", Path(temp_dir), (53,), (), ())
+                with patch("scanpilot.cli._command_check", return_value=ServiceCheck(
+                    "DNS", "Direct zone transfer", status, details,
+                )):
+                    found, failures = _direct_axfr(
+                        result, "10.129.1.107", "friendzone.red", 10, Console(file=output), Console(file=error)
+                    )
+                self.assertEqual(found, ())
+                self.assertEqual(failures, expected)
+                self.assertIn(message, " ".join((output.getvalue() + error.getvalue()).split()))
+                self.assertIn(details, (Path(temp_dir) / "axfr-friendzone.red.txt").read_text())
+
     def test_fierce_extracts_valid_in_domain_found_records(self) -> None:
         output = (
             "Found: hr.friendzone.red. (127.0.0.1)\n"
@@ -345,6 +429,7 @@ class ConsoleOutputTests(unittest.TestCase):
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
                 patch("scanpilot.cli.run_service_checks", return_value=()),
                 patch("scanpilot.cli.socket.getaddrinfo", side_effect=lookup),
+                patch("scanpilot.cli._direct_axfr", return_value=((), 0)),
                 patch("scanpilot.cli._command_check", return_value=ServiceCheck(
                     "DNS", "Fierce enumeration", "success",
                     "Zone: failure\nFound: hr.friendzone.red. (127.0.0.1)\n",
@@ -362,6 +447,88 @@ class ConsoleOutputTests(unittest.TestCase):
             self.assertEqual(scanned.target, "hr.friendzone.red")
             self.assertEqual(scanned.directory.name, "hr.friendzone.red")
             self.assertEqual(ffuf.call_args.args[1], WebService(80, "http"))
+
+    def test_direct_axfr_and_fierce_merge_before_hosts_and_ffuf_prompts(self) -> None:
+        output, error = io.StringIO(), io.StringIO()
+        console = Console(file=output, force_terminal=True, no_color=True, width=200)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            root = Path(temp_dir)
+            hosts = root / "hosts"
+            hosts.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+            wordlist = root / "words.txt"
+            wordlist.write_text("admin\n", encoding="utf-8")
+
+            def fake_scan(*, target, directory, **kwargs):
+                directory.mkdir(parents=True)
+                return ScanResult(
+                    target, directory, (53, 80), (), (), (WebService(80, "http"),),
+                    (DetectedService(53, "tcp", "domain"),), ("friendzone.red",), "10.129.1.107",
+                )
+
+            def check(label, action, program, args, timeout):
+                details = AXFR_OUTPUT if program == "dig" else (
+                    "Zone: failure\nFound: hr.friendzone.red. (127.0.0.1)\n"
+                )
+                return ServiceCheck(label, action, "success", details)
+
+            with (
+                patch("scanpilot.cli.Console", side_effect=[console, Console(file=error)]),
+                patch("scanpilot.cli._HOSTS_PATH", hosts),
+                patch("scanpilot.cli.sys.platform", "linux"),
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=["", "y", "y", "y", "n", "y", "", "n", "y", ""]) as prompt,
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                patch("scanpilot.cli.run_service_checks", return_value=()),
+                patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.129.1.107", 0))]),
+                patch("scanpilot.cli._command_check", side_effect=check) as command,
+                patch("scanpilot.cli._run_ffuf", return_value=root / "results.json") as ffuf,
+                patch("scanpilot.cli._ffuf_results", return_value=[]),
+                patch("scanpilot.cli._ffuf_request_errors", return_value=0),
+            ):
+                code = main(["friendzone", "--check", "--output-dir", str(root), "--wordlist", str(wordlist)])
+            self.assertEqual(code, 0)
+            self.assertEqual([call.args[2] for call in command.call_args_list], ["dig", "fierce"])
+            self.assertEqual(prompt.call_count, 10)
+            for name in ("administrator1", "hr", "uploads"):
+                self.assertIn(f"10.129.1.107\t{name}.friendzone.red", hosts.read_text())
+            self.assertEqual(
+                {call.args[0].target for call in ffuf.call_args_list},
+                {"administrator1.friendzone.red", "uploads.friendzone.red"},
+            )
+            self.assertIn("Direct zone transfer succeeded; 3 subdomain(s) found", output.getvalue())
+
+    def test_dns_checks_run_independently_when_one_fails(self) -> None:
+        for failing in ("dig", "fierce"):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+                console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
+                result = ScanResult(
+                    "192.0.2.53", Path(temp_dir), (53,), (), (), (),
+                    (DetectedService(53, "tcp", "domain"),), ("friendzone.red",),
+                )
+                pending = []
+
+                def check(label, action, program, args, timeout):
+                    if program == failing:
+                        return ServiceCheck(label, action, "error", f"{program} not found")
+                    details = AXFR_OUTPUT if program == "dig" else (
+                        "Zone: failure\nFound: hr.friendzone.red. (127.0.0.1)\n"
+                    )
+                    return ServiceCheck(label, action, "success", details)
+
+                with (
+                    patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                    patch.object(console, "input", return_value=""),
+                    patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.53", 0))]),
+                    patch("scanpilot.cli._command_check", side_effect=check) as command,
+                    patch("scanpilot.cli._prepare_subdomains", return_value=0) as prepare,
+                ):
+                    failures = _prompt_fierce([result], 30, console, Console(file=io.StringIO()), pending)
+                self.assertEqual(failures, 1)
+                self.assertEqual([call.args[2] for call in command.call_args_list], ["dig", "fierce"])
+                names = {name for name, _ in prepare.call_args.args[2]}
+                self.assertIn("hr.friendzone.red", names)
+                self.assertEqual(len(names), 1 if failing == "dig" else 3)
 
     def test_hostname_without_scanned_ip_does_not_modify_hosts(self) -> None:
         output, error = io.StringIO(), io.StringIO()
@@ -470,6 +637,7 @@ class ConsoleOutputTests(unittest.TestCase):
                     patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
                     patch.object(console, "input", return_value=answer) as prompt,
                     patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.53", 0))]),
+                    patch("scanpilot.cli._direct_axfr", return_value=((), 0)),
                     patch("scanpilot.cli._command_check", return_value=ServiceCheck(
                         "DNS", "Fierce enumeration", "success", "Zone: failure\nFound: www.example (192.0.2.1)",
                     )) as command,
@@ -498,6 +666,7 @@ class ConsoleOutputTests(unittest.TestCase):
                 patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
                 patch.object(console, "input", side_effect=answer),
                 patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.53", 0))]),
+                patch("scanpilot.cli._direct_axfr", return_value=((), 0)),
                 patch("scanpilot.cli._command_check", return_value=ServiceCheck(
                     "DNS", "Fierce enumeration", "success", "Zone: success",
                 )),
@@ -525,6 +694,7 @@ class ConsoleOutputTests(unittest.TestCase):
                     patch("scanpilot.cli.sys.stdin.isatty", return_value=mode != "noninteractive"),
                     patch.object(console, "input", return_value="" if mode == "declined" else "example.test") as prompt,
                     patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.53", 0))]),
+                    patch("scanpilot.cli._direct_axfr", return_value=((), 0)),
                     patch("scanpilot.cli._command_check", return_value=check) as command,
                 ):
                     failures = _prompt_fierce([result], 30, console, Console(file=error))

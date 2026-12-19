@@ -724,6 +724,111 @@ def _fierce_subdomains(
     return tuple(found.items()), tuple(rejected)
 
 
+def _axfr_subdomains(
+    output: str, domain: str
+) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
+    records: list[list[str]] = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line or line.startswith(";"):
+            continue
+        fields = line.split()
+        if len(fields) < 5 or not fields[1].isdigit() or fields[2].upper() != "IN":
+            raise ScanError(f"Unrecognized AXFR record: {_compact_output(line)}")
+        records.append(fields)
+    footer = re.search(r"(?m)^;;\s*XFR size:\s*(\d+)\s+records\b", output)
+    if footer is None or len(records) < 2 or int(footer.group(1)) != len(records):
+        raise ScanError("AXFR output does not show a complete transfer")
+    first, last = records[0], records[-1]
+    if (
+        first[0].rstrip(".").lower() != domain.lower()
+        or last[0].rstrip(".").lower() != domain.lower()
+        or first[3].upper() != "SOA" or last[3].upper() != "SOA"
+        or len(first) != 11 or len(last) != 11
+        or not all(part.isdigit() for part in first[6:11])
+        or [part.lower() for part in first[4:]] != [part.lower() for part in last[4:]]
+    ):
+        raise ScanError("AXFR output has missing or inconsistent opening and closing SOA records")
+    found: dict[str, str] = {}
+    rejected = []
+    for record in records[1:-1]:
+        kind = record[3].upper()
+        if kind not in {"A", "AAAA"}:
+            continue
+        if len(record) != 5:
+            raise ScanError(f"Invalid AXFR address record: {_compact_output(' '.join(record))}")
+        try:
+            address = ipaddress.ip_address(record[4])
+        except ValueError as exc:
+            raise ScanError(f"Invalid AXFR address record: {_compact_output(' '.join(record))}") from exc
+        if (kind == "A") != (address.version == 4):
+            raise ScanError(f"Invalid AXFR address type: {_compact_output(' '.join(record))}")
+        try:
+            name = validate_target(record[0]).lower()
+        except TargetError:
+            rejected.append(" ".join(record))
+            continue
+        if name == domain.lower():
+            continue
+        if not name.endswith("." + domain.lower()):
+            rejected.append(" ".join(record))
+        elif name not in found:
+            found[name] = str(address)
+    return tuple(found.items()), tuple(rejected)
+
+
+def _direct_axfr(
+    result: ScanResult, server: str, domain: str, timeout: int, console: Console, errors: Console
+) -> tuple[tuple[tuple[str, str], ...], int]:
+    console.print(Text.assemble(
+        ("[*]", "cyan"), f" {result.target}: Checking {domain} zone transfer directly against {server}"
+    ))
+    check = _command_check(
+        "DNS", "Direct zone transfer", "dig",
+        ["-r", f"@{server}", "-p", "53", domain, "AXFR", "+tries=1"], min(timeout, 15),
+    )
+    evidence = result.directory / f"axfr-{domain}.txt"
+    try:
+        evidence.write_text(
+            f"Target: {result.target}\nDNS server: {server}\nDomain: {domain}\n"
+            f"Status: {check.status}\n\n{check.details}\n", encoding="utf-8",
+        )
+    except OSError as exc:
+        errors.print(Text.assemble(("[-]", "red"), f" Cannot write {evidence}: {exc}"))
+        return (), 1
+    status = re.search(
+        r"(?im)^;;\s*->>HEADER<<-.*\bstatus:\s*(REFUSED|NOTAUTH|NXDOMAIN)\b",
+        check.details,
+    )
+    if status:
+        console.print(Text.assemble(
+            ("✔", "green"), f" {domain}: Direct zone transfer not completed ({status.group(1).upper()}); evidence: {evidence}"
+        ))
+        return (), 0
+    if check.status != "success":
+        errors.print(Text.assemble(
+            ("[-]", "red"), f" {domain}: Direct zone transfer failed or was inconclusive: "
+            f"{_compact_output(check.details)}; evidence: {evidence}"
+        ))
+        return (), 1
+    try:
+        subdomains, rejected = _axfr_subdomains(check.details, domain)
+    except ScanError as exc:
+        errors.print(Text.assemble(
+            ("[-]", "red"), f" {domain}: {exc}; evidence: {evidence}"
+        ))
+        return (), 1
+    for line in rejected:
+        errors.print(Text.assemble(
+            ("[!]", "yellow"), f" Ignoring invalid or out-of-domain AXFR hostname: {_compact_output(line)}"
+        ))
+    console.print(Text.assemble(
+        ("●", "red"), f" {domain}: Direct zone transfer succeeded; "
+        f"{len(subdomains)} subdomain(s) found; evidence: {evidence}"
+    ))
+    return subdomains, 0
+
+
 def _hosts_content() -> str:
     try:
         return _HOSTS_PATH.read_text(encoding="utf-8")
@@ -794,7 +899,7 @@ def _prepare_subdomains(
                     f"{hostname} already has conflicting {_HOSTS_PATH} entries: {', '.join(sorted(existing))}"
                 )
             console.print(Text(
-                f"Fierce found {hostname} at {reported}; scanned target address: {address}."
+                f"DNS found {hostname} at {reported}; scanned target address: {address}."
             ))
             action = (
                 f"Use existing {hostname} -> {address} entry for web enumeration"
@@ -867,7 +972,8 @@ def _prompt_fierce(
             ))
             continue
         console.print(Text(
-            f"{result.target}: Fierce may query discovered authoritative servers and "
+            f"{result.target}: Direct AXFR connects to the scanned host on TCP port 53. "
+            "Fierce may query discovered authoritative servers and "
             "perform broader DNS enumeration, including nearby IP reverse lookups. "
             "Only use an authorized domain."
         ))
@@ -920,6 +1026,21 @@ def _prompt_fierce(
             ))
             failures += 1
             continue
+        scanned_address = result.scanned_address
+        if scanned_address is None:
+            try:
+                scanned_address = str(ipaddress.ip_address(result.target))
+            except ValueError:
+                errors.print(Text.assemble(
+                    ("[!]", "yellow"), f" {result.target}: Scanned IP is unavailable in Nmap evidence; "
+                    "direct AXFR and subdomain web enumeration skipped."
+                ))
+        direct_subdomains: tuple[tuple[str, str], ...] = ()
+        if scanned_address is not None:
+            direct_subdomains, direct_failures = _direct_axfr(
+                result, scanned_address, domain, timeout, console, errors,
+            )
+            failures += direct_failures
         args = ["--domain", domain, "--dns-servers", server]
         if not any(service.protocol == "udp" for service in eligible):
             args.append("--tcp")
@@ -928,6 +1049,7 @@ def _prompt_fierce(
         ))
         check = _command_check("DNS", "Fierce enumeration", "fierce", args, timeout)
         evidence = result.directory / f"fierce-{domain}.txt"
+        fierce_subdomains: tuple[tuple[str, str], ...] = ()
         try:
             evidence.write_text(
                 f"Target: {result.target}\nDNS server: {server}\nDomain: {domain}\n"
@@ -936,46 +1058,39 @@ def _prompt_fierce(
         except OSError as exc:
             errors.print(Text.assemble(("[-]", "red"), f" Cannot write {evidence}: {exc}"))
             failures += 1
-            continue
-        if check.status == "error":
-            errors.print(Text.assemble(
-                ("[-]", "red"), f" {result.target}: {_compact_output(check.details)}; evidence: {evidence}"
-            ))
-            failures += 1
-            continue
-        zone = re.search(r"^Zone:\s*(success|failure)\s*$", check.details, re.MULTILINE)
-        if zone is None:
-            errors.print(Text.assemble(
-                ("[-]", "red"), f" {result.target}: Unrecognized Fierce output; evidence: {evidence}"
-            ))
-            failures += 1
-            continue
-        found = len(re.findall(r"^Found:", check.details, re.MULTILINE))
-        console.print(Text.assemble(
-            ("●", "red") if zone.group(1) == "success" or found else ("!", "yellow"),
-            f" {domain}: Fierce reports zone transfer {zone.group(1)}; "
-            f"{found} subdomain(s) found; evidence: {evidence}",
-        ))
-        if pending_subdomains is not None:
-            subdomains, rejected = _fierce_subdomains(check.details, domain)
-            for line in rejected:
+        else:
+            if check.status == "error":
                 errors.print(Text.assemble(
-                    ("[!]", "yellow"), f" Ignoring invalid or out-of-domain Fierce result: {_compact_output(line)}"
+                    ("[-]", "red"), f" {result.target}: {_compact_output(check.details)}; evidence: {evidence}"
                 ))
-            if subdomains:
-                scanned_address = result.scanned_address
-                if scanned_address is None:
-                    try:
-                        scanned_address = str(ipaddress.ip_address(result.target))
-                    except ValueError:
+                failures += 1
+            else:
+                zone = re.search(r"^Zone:\s*(success|failure)\s*$", check.details, re.MULTILINE)
+                if zone is None:
+                    errors.print(Text.assemble(
+                        ("[-]", "red"), f" {result.target}: Unrecognized Fierce output; evidence: {evidence}"
+                    ))
+                    failures += 1
+                else:
+                    found = len(re.findall(r"^Found:", check.details, re.MULTILINE))
+                    console.print(Text.assemble(
+                        ("●", "red") if zone.group(1) == "success" or found else ("!", "yellow"),
+                        f" {domain}: Fierce reports zone transfer {zone.group(1)}; "
+                        f"{found} subdomain(s) found; evidence: {evidence}",
+                    ))
+                    fierce_subdomains, rejected = _fierce_subdomains(check.details, domain)
+                    for line in rejected:
                         errors.print(Text.assemble(
-                            ("[!]", "yellow"), f" {result.target}: Scanned IP is unavailable in Nmap evidence; "
-                            "hosts entries and subdomain web enumeration skipped."
+                            ("[!]", "yellow"),
+                            f" Ignoring invalid or out-of-domain Fierce result: {_compact_output(line)}",
                         ))
-                if scanned_address is not None:
-                    failures += _prepare_subdomains(
-                        result, scanned_address, subdomains, pending_subdomains, console, errors,
-                    )
+        if pending_subdomains is not None and scanned_address is not None:
+            merged = dict(direct_subdomains)
+            for name, address in fierce_subdomains:
+                merged.setdefault(name, address)
+            failures += _prepare_subdomains(
+                result, scanned_address, tuple(merged.items()), pending_subdomains, console, errors,
+            )
     return failures
 
 

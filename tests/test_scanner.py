@@ -17,6 +17,7 @@ from scanpilot.scanner import (
     _read_host_discovery,
     _read_ports,
     _read_observations,
+    _read_scanned_address,
     _read_services,
     _run_nmap,
     _tcp_response_reason,
@@ -27,6 +28,20 @@ from scanpilot.scanner import (
 
 
 class NmapXmlTests(unittest.TestCase):
+    def test_reads_actual_scanned_ip_from_nmap_host(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            path = Path(temp_dir) / "tcp-ports.xml"
+            path.write_text(
+                '<nmaprun><host><address addr="00:11:22:33:44:55" addrtype="mac"/>'
+                '<address addr="10.129.1.107" addrtype="ipv4"/></host></nmaprun>', encoding="utf-8"
+            )
+            self.assertEqual(_read_scanned_address(path), "10.129.1.107")
+            path.write_text('<nmaprun><host/></nmaprun>', encoding="utf-8")
+            self.assertIsNone(_read_scanned_address(path))
+            path.write_text('<nmaprun><host><address addr="bad" addrtype="ipv4"/></host></nmaprun>', encoding="utf-8")
+            with self.assertRaises(ScanError):
+                _read_scanned_address(path)
+
     def test_extracts_only_valid_dns_certificate_hints(self) -> None:
         xml = """<nmaprun><host><ports>
           <port protocol="tcp" portid="443"><script id="ssl-cert"

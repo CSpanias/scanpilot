@@ -1,18 +1,19 @@
 import contextlib
 import datetime as dt
 import io
+import subprocess
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from rich.console import Console
 
 from scanpilot import __version__
 from scanpilot.cli import (
-    _build_parser, _new_run_directory, _print_checks, _print_ports, _print_services,
-    _prompt_fierce, _prompt_ftp_downloads, main,
+    _add_hosts_entry, _build_parser, _fierce_subdomains, _new_run_directory, _prepare_subdomains,
+    _print_checks, _print_ports, _print_services, _prompt_fierce, _prompt_ftp_downloads, main,
 )
 from scanpilot.scanner import (
     DetectedService, HostDiscovery, NmapScript, PortDiscovery, ScanError, ScanResult,
@@ -70,6 +71,16 @@ class SavedScanTests(unittest.TestCase):
             path.write_text(xml, encoding="utf-8")
             result = load_saved_scan("192.0.2.10", directory, False, 100)
             self.assertEqual(result.certificate_domains, ("friendzone.red",))
+
+    def test_reused_scan_keeps_original_scanned_ip(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            directory = _saved_scan(Path(temp_dir), "run_20261205-120000")
+            path = directory / "tcp-ports.xml"
+            xml = path.read_text(encoding="utf-8").replace(
+                "<host>", '<host><address addr="10.129.1.107" addrtype="ipv4"/>'
+            )
+            path.write_text(xml, encoding="utf-8")
+            self.assertEqual(load_saved_scan("192.0.2.10", directory, False, 100).scanned_address, "10.129.1.107")
 
     def test_reused_scan_suggests_certificate_name_for_fierce(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True, width=160)
@@ -222,6 +233,160 @@ class SavedScanTests(unittest.TestCase):
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_fierce_extracts_valid_in_domain_found_records(self) -> None:
+        output = (
+            "Found: hr.friendzone.red. (127.0.0.1)\n"
+            "Found: HR.friendzone.red. (192.0.2.1)\n"
+            "Found: nofriendzone.red. (192.0.2.1)\n"
+            "Found: invalid.friendzone.red. (bad)\n"
+            "Found: bad..friendzone.red. (192.0.2.2)\n"
+            "Nearby:\n{'127.0.0.1': 'localhost.'}\n"
+        )
+        found, rejected = _fierce_subdomains(output, "friendzone.red")
+        self.assertEqual(found, (("hr.friendzone.red", "127.0.0.1"),))
+        self.assertEqual(len(rejected), 3)
+
+    def test_subdomain_hosts_confirmation_preserves_existing_entries(self) -> None:
+        for mode in ("approved", "declined", "existing", "conflict", "resolution-mismatch"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+                root = Path(temp_dir)
+                hosts = root / "hosts"
+                initial = "127.0.0.1 localhost"
+                if mode == "existing":
+                    initial += "\n10.129.1.107 HR.FRIENDZONE.RED"
+                if mode == "conflict":
+                    initial += "\n127.0.0.1 hr.friendzone.red"
+                hosts.write_text(initial, encoding="utf-8")
+                output, error = io.StringIO(), io.StringIO()
+                console = Console(file=output, force_terminal=True, no_color=True, width=200)
+                result = ScanResult("friendzone", root, (80,), (), (), (WebService(80, "http"),))
+                pending = []
+                resolved = "127.0.0.1" if mode == "resolution-mismatch" else "10.129.1.107"
+                with (
+                    patch("scanpilot.cli._HOSTS_PATH", hosts),
+                    patch("scanpilot.cli.sys.platform", "linux"),
+                    patch.object(console, "input", return_value="n" if mode == "declined" else "y") as prompt,
+                    patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 1, 6, "", (resolved, 0))]) as lookup,
+                ):
+                    failures = _prepare_subdomains(
+                        result, "10.129.1.107", (("hr.friendzone.red", "127.0.0.1"),),
+                        pending, console, Console(file=error),
+                    )
+                self.assertEqual(failures, int(mode in {"conflict", "resolution-mismatch"}))
+                self.assertEqual(prompt.call_count, int(mode != "conflict"))
+                if mode in {"approved", "resolution-mismatch"}:
+                    self.assertEqual(hosts.read_text(), initial + "\n10.129.1.107\thr.friendzone.red\n")
+                else:
+                    self.assertEqual(hosts.read_text(), initial)
+                self.assertEqual(len(pending), int(mode in {"approved", "existing"}))
+                self.assertEqual(lookup.call_count, int(mode in {"approved", "existing", "resolution-mismatch"}))
+                if pending:
+                    self.assertEqual(pending[0].target, "hr.friendzone.red")
+                    self.assertEqual(pending[0].directory, root / "subdomains" / "hr.friendzone.red")
+                if mode in {"conflict", "resolution-mismatch"}:
+                    self.assertIn("web enumeration skipped", " ".join(error.getvalue().split()))
+
+    def test_hosts_file_change_during_confirmation_is_not_overwritten(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            hosts = Path(temp_dir) / "hosts"
+            hosts.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+            with patch("scanpilot.cli._HOSTS_PATH", hosts), self.assertRaisesRegex(ScanError, "changed"):
+                _add_hosts_entry("hr.friendzone.red", "10.129.1.107", "different")
+            self.assertEqual(hosts.read_text(), "127.0.0.1 localhost\n")
+
+    def test_hosts_append_uses_sudo_on_permission_failure_and_reports_failure(self) -> None:
+        hosts = MagicMock()
+        hosts.open.side_effect = PermissionError("access denied")
+        for returncode in (0, 1):
+            with (
+                self.subTest(returncode=returncode),
+                patch("scanpilot.cli._HOSTS_PATH", hosts),
+                patch("scanpilot.cli._hosts_content", return_value="127.0.0.1 localhost\n"),
+                patch("scanpilot.cli.shutil.which", side_effect=lambda program: program),
+                patch("scanpilot.cli.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], returncode, stdout="", stderr="denied" if returncode else "",
+                )) as sudo,
+            ):
+                if returncode:
+                    with self.assertRaisesRegex(ScanError, "denied"):
+                        _add_hosts_entry("hr.friendzone.red", "10.129.1.107", "127.0.0.1 localhost\n")
+                else:
+                    _add_hosts_entry("hr.friendzone.red", "10.129.1.107", "127.0.0.1 localhost\n")
+                self.assertEqual(sudo.call_args.args[0][:4], ["sudo", "--", "tee", "-a"])
+                self.assertEqual(sudo.call_args.kwargs["input"], "10.129.1.107\thr.friendzone.red\n")
+
+    def test_fierce_discovery_hosts_and_ffuf_integration(self) -> None:
+        output, error = io.StringIO(), io.StringIO()
+        console = Console(file=output, force_terminal=True, no_color=True, width=200)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            root = Path(temp_dir)
+            hosts = root / "hosts"
+            hosts.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+            wordlist = root / "words.txt"
+            wordlist.write_text("admin\n", encoding="utf-8")
+
+            def fake_scan(*, target, directory, **kwargs):
+                directory.mkdir(parents=True)
+                return ScanResult(
+                    target, directory, (53, 80), (), (), (WebService(80, "http"),),
+                    (DetectedService(53, "tcp", "domain"),), ("friendzone.red",), "10.129.1.107",
+                )
+
+            def lookup(name, *args, **kwargs):
+                return [(2, 1, 6, "", ("10.129.1.107", 0))]
+
+            with (
+                patch("scanpilot.cli.Console", side_effect=[console, Console(file=error)]),
+                patch("scanpilot.cli._HOSTS_PATH", hosts),
+                patch("scanpilot.cli.sys.platform", "linux"),
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=["", "y", "n", "y", ""]),
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                patch("scanpilot.cli.run_service_checks", return_value=()),
+                patch("scanpilot.cli.socket.getaddrinfo", side_effect=lookup),
+                patch("scanpilot.cli._command_check", return_value=ServiceCheck(
+                    "DNS", "Fierce enumeration", "success",
+                    "Zone: failure\nFound: hr.friendzone.red. (127.0.0.1)\n",
+                )),
+                patch("scanpilot.cli._run_ffuf", return_value=root / "results.json") as ffuf,
+                patch("scanpilot.cli._ffuf_results", return_value=[]),
+                patch("scanpilot.cli._ffuf_request_errors", return_value=0),
+            ):
+                code = main(["friendzone", "--check", "--output-dir", str(root), "--wordlist", str(wordlist)])
+            self.assertEqual(code, 0)
+            self.assertIn("10.129.1.107\thr.friendzone.red", hosts.read_text())
+            self.assertIn("127.0.0.1; scanned target address: 10.129.1.107", output.getvalue())
+            ffuf.assert_called_once()
+            scanned = ffuf.call_args.args[0]
+            self.assertEqual(scanned.target, "hr.friendzone.red")
+            self.assertEqual(scanned.directory.name, "hr.friendzone.red")
+            self.assertEqual(ffuf.call_args.args[1], WebService(80, "http"))
+
+    def test_hostname_without_scanned_ip_does_not_modify_hosts(self) -> None:
+        output, error = io.StringIO(), io.StringIO()
+        console = Console(file=output, force_terminal=True, no_color=True, width=200)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult(
+                "friendzone", Path(temp_dir), (53,), (), (), (),
+                (DetectedService(53, "tcp", "domain"),), ("friendzone.red",),
+            )
+            pending = []
+            with (
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", return_value=""),
+                patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("10.129.1.107", 0))]),
+                patch("scanpilot.cli._prepare_subdomains") as prepare,
+                patch("scanpilot.cli._command_check", return_value=ServiceCheck(
+                    "DNS", "Fierce enumeration", "success", "Zone: failure\nFound: hr.friendzone.red. (127.0.0.1)",
+                )),
+            ):
+                code = _prompt_fierce([result], 30, console, Console(file=error), pending)
+            self.assertEqual(code, 0)
+            prepare.assert_not_called()
+            self.assertFalse(pending)
+            self.assertIn("Scanned IP is unavailable", error.getvalue())
+
     def test_smb_duplicate_results_hide_139_only_when_both_match(self) -> None:
         services = (
             DetectedService(139, "tcp", "netbios-ssn"),

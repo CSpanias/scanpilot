@@ -49,6 +49,8 @@ from .reporting import summarize_service
 from .service_checks import ServiceCheck, _command_check, _ftp_download, _nfs_exports, _nfs_mount_check, _rpc_rows, run_service_checks
 from .targets import TargetError, load_targets, validate_target
 
+_HOSTS_PATH = Path("/etc/hosts")
+
 
 def _positive_int(value: str) -> int:
     try:
@@ -697,8 +699,150 @@ def _print_checks(
     return failures
 
 
+def _fierce_subdomains(
+    output: str, domain: str
+) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
+    found: dict[str, str] = {}
+    rejected = []
+    for line in output.splitlines():
+        if not line.startswith("Found:"):
+            continue
+        match = re.fullmatch(r"Found:\s+([^\s()]+)\s+\(([^()\s]+)\)\s*", line)
+        if match is None:
+            rejected.append(line)
+            continue
+        try:
+            name = validate_target(match.group(1)).lower()
+            address = str(ipaddress.ip_address(match.group(2)))
+        except (TargetError, ValueError):
+            rejected.append(line)
+            continue
+        if not name.endswith("." + domain.lower()):
+            rejected.append(line)
+        elif name not in found:
+            found[name] = address
+    return tuple(found.items()), tuple(rejected)
+
+
+def _hosts_content() -> str:
+    try:
+        return _HOSTS_PATH.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ScanError(f"Cannot read {_HOSTS_PATH}: {exc}") from exc
+
+
+def _host_addresses(content: str, hostname: str) -> set[str]:
+    addresses = set()
+    for line in content.splitlines():
+        fields = line.partition("#")[0].split()
+        if len(fields) >= 2 and hostname in {name.rstrip(".").lower() for name in fields[1:]}:
+            try:
+                addresses.add(str(ipaddress.ip_address(fields[0])))
+            except ValueError:
+                addresses.add(fields[0])
+    return addresses
+
+
+def _add_hosts_entry(hostname: str, address: str, original: str) -> None:
+    if _hosts_content() != original:
+        raise ScanError(f"{_HOSTS_PATH} changed while awaiting confirmation; no entry was added")
+    entry = ("" if not original or original.endswith("\n") else "\n") + f"{address}\t{hostname}\n"
+    try:
+        with _HOSTS_PATH.open("a", encoding="utf-8", newline="\n") as hosts:
+            hosts.write(entry)
+    except PermissionError:
+        sudo, tee = shutil.which("sudo"), shutil.which("tee")
+        if sudo is None or tee is None:
+            raise ScanError(f"Cannot write {_HOSTS_PATH}; sudo and tee are required")
+        try:
+            completed = subprocess.run(
+                [sudo, "--", tee, "-a", str(_HOSTS_PATH)], input=entry,
+                text=True, capture_output=True, check=False,
+            )
+        except OSError as exc:
+            raise ScanError(f"Cannot update {_HOSTS_PATH}: {exc}") from exc
+        if completed.returncode:
+            raise ScanError(
+                f"Cannot update {_HOSTS_PATH}: sudo exited with status {completed.returncode}"
+                + (f": {completed.stderr.strip()}" if completed.stderr.strip() else "")
+            )
+    except OSError as exc:
+        raise ScanError(f"Cannot update {_HOSTS_PATH}: {exc}") from exc
+
+
+def _prepare_subdomains(
+    result: ScanResult, server: str, subdomains: tuple[tuple[str, str], ...],
+    pending: list[ScanResult], console: Console, errors: Console,
+) -> int:
+    if not subdomains:
+        return 0
+    if sys.platform != "linux":
+        errors.print(Text.assemble(
+            ("[!]", "yellow"), " Adding discovered subdomains to /etc/hosts is supported on Linux only."
+        ))
+        return 0
+    failures = 0
+    for hostname, reported in subdomains:
+        try:
+            address = str(ipaddress.ip_address(server))
+            if "%" in address:
+                raise ScanError(f"Scoped IPv6 address cannot be added to {_HOSTS_PATH}: {address}")
+            content = _hosts_content()
+            existing = _host_addresses(content, hostname)
+            if existing and existing != {address}:
+                raise ScanError(
+                    f"{hostname} already has conflicting {_HOSTS_PATH} entries: {', '.join(sorted(existing))}"
+                )
+            console.print(Text(
+                f"Fierce found {hostname} at {reported}; scanned target address: {address}."
+            ))
+            action = (
+                f"Use existing {hostname} -> {address} entry for web enumeration"
+                if existing else
+                f"Add {hostname} -> {address} permanently to {_HOSTS_PATH} (may require sudo)"
+            )
+            while True:
+                console.print()
+                try:
+                    answer = _prompt_input(console, f"{action}? [y/N]: ").strip().lower()
+                except EOFError as exc:
+                    raise ScanError("Input ended while confirming a hosts entry") from exc
+                if answer in {"", "n", "no", "y", "yes"}:
+                    break
+                console.print(Text("Please enter y or n.", style="yellow"))
+            if answer not in {"y", "yes"}:
+                continue
+            if not existing:
+                _add_hosts_entry(hostname, address, content)
+                console.print(Text.assemble(("[+]", "green"), f" Added {hostname} -> {address} to {_HOSTS_PATH}"))
+            current = _host_addresses(_hosts_content(), hostname)
+            if current != {address}:
+                raise ScanError(f"Cannot verify a unique {hostname} -> {address} entry in {_HOSTS_PATH}")
+            try:
+                resolved = {
+                    str(ipaddress.ip_address(item[4][0]))
+                    for item in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+                }
+            except (OSError, ValueError) as exc:
+                raise ScanError(f"Cannot verify resolution of {hostname}: {exc}") from exc
+            if resolved != {address}:
+                raise ScanError(f"{hostname} resolves to {', '.join(sorted(resolved)) or 'no address'}, not only {address}")
+            if not any(service.port not in {5985, 5986, 47001} for service in result.web_services):
+                console.print(Text.assemble(
+                    ("[!]", "yellow"), f" {hostname}: No detected HTTP or HTTPS port eligible for ffuf."
+                ))
+            pending.append(replace(
+                result, target=hostname, directory=result.directory / "subdomains" / hostname,
+            ))
+        except (ScanError, ValueError) as exc:
+            errors.print(Text.assemble(("[-]", "red"), f" {exc}; web enumeration skipped."))
+            failures += 1
+    return failures
+
+
 def _prompt_fierce(
-    results: list[ScanResult], timeout: int, console: Console, errors: Console
+    results: list[ScanResult], timeout: int, console: Console, errors: Console,
+    pending_subdomains: list[ScanResult] | None = None,
 ) -> int:
     targets = [
         (result, [service for service in result.services if service.name == "domain"])
@@ -765,8 +909,11 @@ def _prompt_fierce(
         if not domain:
             continue
         try:
-            addresses = socket.getaddrinfo(result.target, None, type=socket.SOCK_DGRAM)
-            server = addresses[0][4][0]
+            if result.scanned_address is not None:
+                server = result.scanned_address
+            else:
+                addresses = socket.getaddrinfo(result.target, None, type=socket.SOCK_DGRAM)
+                server = addresses[0][4][0]
         except (OSError, IndexError) as exc:
             errors.print(Text.assemble(
                 ("[-]", "red"), f" {result.target}: Cannot resolve DNS server address: {exc}"
@@ -809,6 +956,26 @@ def _prompt_fierce(
             f" {domain}: Fierce reports zone transfer {zone.group(1)}; "
             f"{found} subdomain(s) found; evidence: {evidence}",
         ))
+        if pending_subdomains is not None:
+            subdomains, rejected = _fierce_subdomains(check.details, domain)
+            for line in rejected:
+                errors.print(Text.assemble(
+                    ("[!]", "yellow"), f" Ignoring invalid or out-of-domain Fierce result: {_compact_output(line)}"
+                ))
+            if subdomains:
+                scanned_address = result.scanned_address
+                if scanned_address is None:
+                    try:
+                        scanned_address = str(ipaddress.ip_address(result.target))
+                    except ValueError:
+                        errors.print(Text.assemble(
+                            ("[!]", "yellow"), f" {result.target}: Scanned IP is unavailable in Nmap evidence; "
+                            "hosts entries and subdomain web enumeration skipped."
+                        ))
+                if scanned_address is not None:
+                    failures += _prepare_subdomains(
+                        result, scanned_address, subdomains, pending_subdomains, console, errors,
+                    )
     return failures
 
 
@@ -1024,6 +1191,7 @@ def _run_ffuf(result: ScanResult, service: WebService, wordlist: Path) -> Path:
         "-of", "json",
     ]
     try:
+        result.directory.mkdir(parents=True, exist_ok=True)
         with log.open("w", encoding="utf-8") as evidence:
             completed = subprocess.run(command, stdout=evidence, stderr=subprocess.STDOUT, check=False)
     except OSError as exc:
@@ -1322,8 +1490,13 @@ def main(argv: list[str] | None = None) -> int:
                 if total_task is not None:
                     progress.update(total_task, advance=1, status=f"{processed_count}/{len(targets)}")
 
-    dns_failures = _prompt_fierce(completed_results, args.timeout, console, errors) if args.check else 0
-    ffuf_failures = _prompt_ffuf(completed_results, args.wordlist, console, errors) if args.check else 0
+    pending_subdomains: list[ScanResult] = []
+    dns_failures = _prompt_fierce(
+        completed_results, args.timeout, console, errors, pending_subdomains,
+    ) if args.check else 0
+    ffuf_failures = _prompt_ffuf(
+        [*completed_results, *pending_subdomains], args.wordlist, console, errors,
+    ) if args.check else 0
     ftp_failures = _prompt_ftp_downloads(pending_ftp, args.timeout, console, errors) if args.check else 0
     discovery_error_count = discovery_errors.qsize()
     has_errors = failures or discovery_error_count or check_failures or dns_failures or ffuf_failures or ftp_failures

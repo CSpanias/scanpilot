@@ -125,6 +125,23 @@ class FfufTests(unittest.TestCase):
             self.assertEqual(command[command.index("-of") + 1], "json")
             self.assertEqual(output.name, "ffuf-https-443.json")
 
+    def test_subdomain_evidence_does_not_overwrite_original_host_results(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            root = Path(temp_dir)
+            wordlist = root / "words.txt"
+            wordlist.write_text("test\n", encoding="utf-8")
+            original_log = root / "ffuf-http-80.log"
+            original_log.write_text("original evidence", encoding="utf-8")
+            result = ScanResult("hr.friendzone.red", root / "subdomains" / "hr.friendzone.red", (80,), (), ())
+            with (
+                patch("scanpilot.cli.shutil.which", return_value="ffuf"),
+                patch("scanpilot.cli.subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run,
+            ):
+                output = _run_ffuf(result, WebService(80, "http"), wordlist)
+            self.assertEqual(original_log.read_text(encoding="utf-8"), "original evidence")
+            self.assertTrue(output.parent.is_dir())
+            self.assertIn("http://hr.friendzone.red:80/FUZZ", run.call_args.args[0])
+
     def test_formats_ipv6_url(self) -> None:
         self.assertEqual(_web_url("2001:db8::1", WebService(80, "http")), "http://[2001:db8::1]:80")
         self.assertEqual(_web_url("fe80::1%eth0", WebService(80, "http")), "http://[fe80::1%25eth0]:80")

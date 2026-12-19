@@ -80,6 +80,7 @@ class ScanResult:
     web_services: tuple[WebService, ...] = ()
     services: tuple[DetectedService, ...] = ()
     certificate_domains: tuple[str, ...] = ()
+    scanned_address: str | None = None
 
 
 def _web_url(target: str, service: WebService) -> str:
@@ -164,6 +165,21 @@ def _read_ports(xml_path: Path, protocol: str) -> tuple[tuple[int, ...], tuple[i
         elif state.get("state") == "open|filtered":
             ambiguous_ports.add(port_number)
     return tuple(sorted(open_ports)), tuple(sorted(ambiguous_ports))
+
+
+def _read_scanned_address(xml_path: Path) -> str | None:
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise ScanError(f"Cannot read Nmap XML output {xml_path}: {exc}") from exc
+    for address in root.findall("./host/address"):
+        if address.get("addrtype") not in {"ipv4", "ipv6"}:
+            continue
+        try:
+            return str(ipaddress.ip_address(address.attrib["addr"]))
+        except (KeyError, ValueError) as exc:
+            raise ScanError(f"Invalid scanned address in Nmap XML output {xml_path}") from exc
+    return None
 
 
 def _tcp_response_reason(xml_path: Path, open_ports: tuple[int, ...]) -> str | None:
@@ -422,6 +438,7 @@ def load_saved_scan(
         web_services=_web_services(tcp_services),
         services=(*tcp_services, *udp_services),
         certificate_domains=_certificate_domains(directory / "tcp-services.xml") if tcp_open else (),
+        scanned_address=_read_scanned_address(directory / "tcp-ports.xml"),
     )
 
 
@@ -713,4 +730,5 @@ def scan_target(
         web_services=web_services,
         services=(*tcp_services, *udp_services),
         certificate_domains=_certificate_domains(directory / "tcp-services.xml") if tcp_open else (),
+        scanned_address=_read_scanned_address(directory / "tcp-ports.xml"),
     )

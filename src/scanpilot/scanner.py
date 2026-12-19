@@ -9,6 +9,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Literal
 
+from .targets import TargetError, validate_target
+
 
 class ScanError(RuntimeError):
     """Raised when an Nmap phase cannot be completed reliably."""
@@ -77,6 +79,7 @@ class ScanResult:
     udp_ambiguous: tuple[int, ...]
     web_services: tuple[WebService, ...] = ()
     services: tuple[DetectedService, ...] = ()
+    certificate_domains: tuple[str, ...] = ()
 
 
 def _web_url(target: str, service: WebService) -> str:
@@ -325,6 +328,32 @@ def _web_services(services: tuple[DetectedService, ...]) -> tuple[WebService, ..
     return tuple(sorted(web, key=lambda service: (service.port, service.scheme)))
 
 
+def _certificate_domains(xml_path: Path) -> tuple[str, ...]:
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise ScanError(f"Cannot read Nmap XML output {xml_path}: {exc}") from exc
+    domains: list[str] = []
+    for script in root.findall(".//port/script[@id='ssl-cert']"):
+        for match in re.finditer(
+            r"(?i)(?:commonName=|DNS:)\s*(?:\*\.)?([a-z0-9][a-z0-9.-]*)",
+            script.get("output", ""),
+        ):
+            try:
+                domain = validate_target(match.group(1).rstrip(".")).lower()
+                try:
+                    ipaddress.ip_address(domain)
+                except ValueError:
+                    pass
+                else:
+                    continue
+            except TargetError:
+                continue
+            if "." in domain and domain not in domains:
+                domains.append(domain)
+    return tuple(domains)
+
+
 def load_saved_scan(
     target: str, directory: Path, udp: bool, udp_top_ports: int
 ) -> ScanResult:
@@ -392,6 +421,7 @@ def load_saved_scan(
         udp_ambiguous=udp_ambiguous,
         web_services=_web_services(tcp_services),
         services=(*tcp_services, *udp_services),
+        certificate_domains=_certificate_domains(directory / "tcp-services.xml") if tcp_open else (),
     )
 
 
@@ -682,4 +712,5 @@ def scan_target(
         udp_ambiguous=udp_ambiguous,
         web_services=web_services,
         services=(*tcp_services, *udp_services),
+        certificate_domains=_certificate_domains(directory / "tcp-services.xml") if tcp_open else (),
     )

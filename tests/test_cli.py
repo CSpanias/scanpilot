@@ -11,7 +11,8 @@ from rich.console import Console
 
 from scanpilot import __version__
 from scanpilot.cli import (
-    _build_parser, _new_run_directory, _print_ports, _print_services, _prompt_ftp_downloads, main,
+    _build_parser, _new_run_directory, _print_checks, _print_ports, _print_services,
+    _prompt_fierce, _prompt_ftp_downloads, main,
 )
 from scanpilot.scanner import (
     DetectedService, HostDiscovery, NmapScript, PortDiscovery, ScanError, ScanResult,
@@ -60,6 +61,54 @@ class SavedScanTests(unittest.TestCase):
             with self.assertRaisesRegex(ScanError, "Insufficient scan coverage"):
                 load_saved_scan("192.0.2.10", directory, True, 1000)
 
+    def test_loads_certificate_hints_from_reused_service_scan(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            directory = _saved_scan(Path(temp_dir), "run_20261205-120000")
+            path = directory / "tcp-services.xml"
+            xml = path.read_text(encoding="utf-8")
+            xml = xml.replace("</port>", '<script id="ssl-cert" output="Subject: commonName=friendzone.red"/></port>')
+            path.write_text(xml, encoding="utf-8")
+            result = load_saved_scan("192.0.2.10", directory, False, 100)
+            self.assertEqual(result.certificate_domains, ("friendzone.red",))
+
+    def test_reused_scan_suggests_certificate_name_for_fierce(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True, width=160)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            base = Path(temp_dir)
+            source = _saved_scan(base, "run_20261205-120000")
+            for name in ("tcp-ports.xml", "tcp-services.xml"):
+                path = source / name
+                xml = path.read_text(encoding="utf-8").replace(
+                    'portid="80"', 'portid="53"'
+                ).replace('name="http"', 'name="domain"').replace(
+                    'numservices="1" services="80"', 'numservices="2" services="53,443"'
+                )
+                cert = '<script id="ssl-cert" output="Subject: commonName=friendzone.red"/>' if name == "tcp-services.xml" else ""
+                xml = xml.replace(
+                    "</ports>", '<port protocol="tcp" portid="443"><state state="open"/>'
+                    f'<service name="http"/>{cert}</port></ports>'
+                )
+                path.write_text(xml, encoding="utf-8")
+            with (
+                patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=["", ""]) as prompt,
+                patch("scanpilot.cli.scan_target") as scan,
+                patch("scanpilot.cli.run_service_checks", return_value=()),
+                patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.10", 0))]),
+                patch("scanpilot.cli._command_check", return_value=ServiceCheck(
+                    "DNS", "Fierce enumeration", "success", "Zone: success",
+                )) as fierce,
+                patch("scanpilot.cli._prompt_ffuf", return_value=0),
+                patch("scanpilot.cli._prompt_ftp_downloads", return_value=0),
+            ):
+                code = main(["192.0.2.10", "--check", "--output-dir", str(base)])
+            self.assertEqual(code, 0)
+            scan.assert_not_called()
+            self.assertEqual(prompt.call_count, 2)
+            self.assertIn("[friendzone.red]", str(prompt.call_args_list[1].args[0]))
+            self.assertEqual(fierce.call_args.args[3][1], "friendzone.red")
+
     def test_rejects_missing_incomplete_and_wrong_target_xml(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
             directory = _saved_scan(Path(temp_dir), "run_20261205-120000")
@@ -96,6 +145,7 @@ class SavedScanTests(unittest.TestCase):
                 patch("scanpilot.cli.shutil.which", return_value=None) as which,
                 patch("scanpilot.cli.scan_target") as scan,
                 patch("scanpilot.cli.run_service_checks", return_value=()) as checks,
+                patch("scanpilot.cli._prompt_fierce", return_value=0),
                 patch("scanpilot.cli._prompt_ffuf", return_value=0) as ffuf,
                 patch("scanpilot.cli._prompt_ftp_downloads", return_value=0),
             ):
@@ -172,6 +222,130 @@ class SavedScanTests(unittest.TestCase):
 
 
 class ConsoleOutputTests(unittest.TestCase):
+    def test_smb_duplicate_results_hide_139_only_when_both_match(self) -> None:
+        services = (
+            DetectedService(139, "tcp", "netbios-ssn"),
+            DetectedService(445, "tcp", "microsoft-ds"),
+        )
+        shares = "Sharename       Type      Comment\n---------       ----      -------\npublic          Disk\n"
+        for status, second_details, hidden in (
+            ("success", shares, True),
+            ("success", shares.replace("public", "private"), False),
+            ("error", "connection refused", False),
+        ):
+            with self.subTest(status=status, details=second_details), tempfile.TemporaryDirectory(
+                dir=Path(__file__).parent
+            ) as temp_dir:
+                stdout, stderr = io.StringIO(), io.StringIO()
+                checks = (
+                    ServiceCheck("NETBIOS-SSN 139/tcp", "Listing", "success", shares),
+                    ServiceCheck("MICROSOFT-DS 445/tcp", "Listing", status, second_details),
+                )
+                result = ScanResult("host", Path(temp_dir), (139, 445), (), (), (), services)
+                with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                    _print_checks(result, 10, Console(file=stdout), Console(file=stderr), lambda *_: None)
+                self.assertEqual("139/tcp" not in stdout.getvalue(), hidden)
+                self.assertIn("445/tcp", stdout.getvalue() + stderr.getvalue())
+                evidence = (Path(temp_dir) / "service-checks.txt").read_text(encoding="utf-8")
+                self.assertIn("NETBIOS-SSN 139/tcp", evidence)
+                self.assertIn("MICROSOFT-DS 445/tcp", evidence)
+
+    def test_smb_139_is_visible_when_445_was_not_open(self) -> None:
+        output = io.StringIO()
+        shares = "Sharename       Type      Comment\n---------       ----      -------\npublic          Disk\n"
+        checks = (
+            ServiceCheck("NETBIOS-SSN 139/tcp", "Listing", "success", shares),
+            ServiceCheck("MICROSOFT-DS 445/tcp", "Listing", "success", shares),
+        )
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("host", Path(temp_dir), (139,), (), (), (), (
+                DetectedService(139, "tcp", "netbios-ssn"),
+                DetectedService(445, "tcp", "microsoft-ds"),
+            ))
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                _print_checks(result, 10, Console(file=output), Console(file=io.StringIO()), lambda *_: None)
+        self.assertIn("139/tcp", output.getvalue())
+
+    def test_fierce_prompts_once_per_target_and_preserves_output(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=True, width=160)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult(
+                "dns.example.test", Path(temp_dir), (53,), (53,), (), (),
+                (DetectedService(53, "tcp", "domain"), DetectedService(53, "udp", "domain")),
+            )
+            details = "NS: ns.example.test\nSOA: ns.example.test\nZone: success\n{'@': 'record'}"
+            with (
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=["192.0.2.1", "example.test"]) as prompt,
+                patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.53", 0))]),
+                patch("scanpilot.cli._command_check", return_value=ServiceCheck(
+                    "DNS", "Fierce enumeration", "success", details,
+                )) as command,
+            ):
+                failures = _prompt_fierce([result], 120, console, Console(file=io.StringIO()))
+            self.assertEqual(failures, 0)
+            self.assertEqual(prompt.call_count, 2)
+            command.assert_called_once_with(
+                "DNS", "Fierce enumeration", "fierce",
+                ["--domain", "example.test", "--dns-servers", "192.0.2.53"], 120,
+            )
+            self.assertIn(details, (Path(temp_dir) / "fierce-example.test.txt").read_text())
+            self.assertIn("zone transfer success", output.getvalue())
+
+    def test_fierce_suggests_certificate_name_and_allows_skipping_or_replacement(self) -> None:
+        for answer, expected in (("", "friendzone.red"), ("-", None), ("other.test", "other.test")):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+                console = Console(file=io.StringIO(), force_terminal=True, width=160)
+                result = ScanResult(
+                    "192.0.2.53", Path(temp_dir), (53,), (), (), (),
+                    (DetectedService(53, "tcp", "domain"),), ("friendzone.red", "www.friendzone.red"),
+                )
+                with (
+                    patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                    patch.object(console, "input", return_value=answer) as prompt,
+                    patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.53", 0))]),
+                    patch("scanpilot.cli._command_check", return_value=ServiceCheck(
+                        "DNS", "Fierce enumeration", "success", "Zone: failure\nFound: www.example (192.0.2.1)",
+                    )) as command,
+                ):
+                    failures = _prompt_fierce([result], 30, console, Console(file=io.StringIO()))
+                self.assertEqual(failures, 0)
+                self.assertIn("[friendzone.red]", str(prompt.call_args.args[0]))
+                self.assertEqual(command.call_count, int(expected is not None))
+                if expected:
+                    self.assertEqual(command.call_args.args[3][1], expected)
+
+    def test_fierce_skip_and_failure_paths(self) -> None:
+        for mode in ("noninteractive", "declined", "nonstandard", "failure", "unrecognized"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+                output, error = io.StringIO(), io.StringIO()
+                console = Console(file=output, force_terminal=mode != "noninteractive")
+                port = 5353 if mode == "nonstandard" else 53
+                result = ScanResult(
+                    "192.0.2.53", Path(temp_dir), (port,), (), (), (),
+                    (DetectedService(port, "tcp", "domain"),),
+                )
+                check = ServiceCheck(
+                    "DNS", "Fierce enumeration", "error" if mode == "failure" else "success",
+                    "fierce not found" if mode == "failure" else "unexpected output",
+                )
+                with (
+                    patch("scanpilot.cli.sys.stdin.isatty", return_value=mode != "noninteractive"),
+                    patch.object(console, "input", return_value="" if mode == "declined" else "example.test") as prompt,
+                    patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.53", 0))]),
+                    patch("scanpilot.cli._command_check", return_value=check) as command,
+                ):
+                    failures = _prompt_fierce([result], 30, console, Console(file=error))
+                expected_failure = mode in {"failure", "unrecognized"}
+                self.assertEqual(failures, int(expected_failure))
+                self.assertEqual(command.call_count, int(expected_failure))
+                self.assertEqual(prompt.call_count, int(mode not in {"noninteractive", "nonstandard"}))
+                if expected_failure:
+                    self.assertIn("--tcp", command.call_args.args[3])
+                    self.assertTrue((Path(temp_dir) / "fierce-example.test.txt").is_file())
+                    self.assertIn("[-]", error.getvalue())
+
     def test_interactive_progress_shows_nmap_phase_and_real_percentage(self) -> None:
         output = io.StringIO()
         console = Console(file=output, force_terminal=True, width=160)

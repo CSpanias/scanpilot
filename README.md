@@ -10,7 +10,7 @@ ScanPilot is an orchestration and evidence tool, not a general-purpose exploitat
 - [uv](https://docs.astral.sh/uv/)
 - Nmap installed and available on `PATH` when a fresh scan is needed
 - Root/raw-socket privileges may be needed for UDP scans
-- Optional with `--check`: ffuf and a web-content wordlist, for prompted web enumeration
+- Optional with `--check`: Fierce for prompted DNS enumeration; ffuf and a web-content wordlist for prompted web enumeration
 - For service checks: `whatweb`, `showmount`, `rpcinfo`, `dig`, `smbclient`, `redis-cli` and GNU `wget` as applicable
 - NFS export inspection requires Linux, root privileges, and NFS client tools (`mount.nfs`, `mount`, `umount`, `ls` and `stat`)
 
@@ -71,10 +71,15 @@ For each target, ScanPilot:
 4. If `--udp` is enabled, scans the selected common UDP ports, immediately displays the results, then runs `-sC -sV` only on UDP ports reported `open` and displays the results.
 5. Reports `open|filtered` UDP ports separately as ambiguous, not confirmed open. Port 111 is omitted from the tables for both protocols.
 6. If `--check` is enabled, runs applicable unauthenticated service checks and displays their results.
-7. With `--check`, prompts to run ffuf for each HTTP or HTTPS service identified by Nmap, except WinRM-related ports 5985, 5986 and 47001.
-8. With `--check`, after service checks and web enumeration finish, offers optional recursive downloads for successful FTP logins.
+7. With `--check`, prompts for a domain to enumerate with Fierce when DNS is found on port 53.
+8. With `--check`, prompts to run ffuf for each HTTP or HTTPS service identified by Nmap, except WinRM-related ports 5985, 5986 and 47001.
+9. With `--check`, after service checks and enumeration finish, offers optional recursive downloads for successful FTP logins.
 
 By default, ScanPilot stops after port scanning and service detection. Pass `--check` to run the additional service checks and their existing follow-ups. The terminal shows per-target scan phases and concise results for automated service checks. Interactive progress bars show Nmap's reported percentage for its current scan task, not an estimate of the entire target; phases without a percentage remain indeterminate. Multiple targets also have a separate processed-target counter. A red dot marks information found automatically, a green check marks a negative result, and a yellow exclamation mark indicates a skipped or failed check requiring attention. Checks include WhatWeb technology fingerprints; FTP logins using `anonymous` and, if rejected, `ftp`; NFS exports; registered RPC services; DNS root SOA queries; SMB share listing with an empty username and password; and unauthenticated Redis PING. SMB is checked separately on each detected SMB TCP port; the server may map empty credentials to a guest account. NFS and RPC checks run once per host. SSH and database logins requiring credentials, FTPS and unsupported services are omitted from the additional-checks display and recorded as skipped in `service-checks.txt`. Full tool output is saved in that file in the target's evidence folder. Missing tools, failures, timeouts and unrecognized output are reported explicitly and result in a nonzero exit status.
+
+Identical successful SMB summaries on ports 139 and 445 are displayed only for port 445; both checks remain in the evidence. Different results and errors remain visible.
+
+When DNS is detected on port 53, `--check` offers an optional Fierce scan. Certificate common names and DNS subject alternative names from Nmap are shown as unverified domain hints, and the first is offered as a default. Confirm or enter an authorized domain; enter `-` to skip, or press Enter to skip when there is no suggestion. Certificate names do not prove the corresponding DNS zone. The prompt is skipped without an interactive terminal. Fierce uses the target as its initial DNS resolver, attempts a zone transfer against the discovered authoritative server, and performs broader DNS enumeration, including reverse lookups of nearby IP addresses. It may contact other DNS servers and names, so confirm they are in scope. Fierce uses TCP for DNS queries when only TCP port 53 was detected. Nonstandard DNS ports cannot be passed to Fierce and are skipped. Full output is saved in `fierce-<domain>.txt`; the scan is limited by `--timeout`.
 
 When `--check` is used interactively, ScanPilot searches the current `--output-dir` for the newest complete scan for each target and offers to reuse it. Press Enter to reuse it, or enter `n` to scan again. With `--udp`, the saved scan must also cover at least the requested number of UDP ports; without `--udp`, only its TCP results are used. Invalid or incomplete saved results are reported and skipped. In non-interactive mode, ScanPilot always performs a fresh scan. Reused results may be stale, and checks still make new connections. The new run keeps its own check evidence and a `scan-source.txt` pointing to the original evidence; the original scan is not overwritten. Nmap is not required if all targets reuse saved results.
 

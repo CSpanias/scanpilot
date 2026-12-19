@@ -13,6 +13,7 @@ from scanpilot.scanner import (
     ScanError,
     WebService,
     _no_dns_args,
+    _certificate_domains,
     _read_host_discovery,
     _read_ports,
     _read_observations,
@@ -26,6 +27,17 @@ from scanpilot.scanner import (
 
 
 class NmapXmlTests(unittest.TestCase):
+    def test_extracts_only_valid_dns_certificate_hints(self) -> None:
+        xml = """<nmaprun><host><ports>
+          <port protocol="tcp" portid="443"><script id="ssl-cert"
+            output="Subject: commonName=friendzone.red/organizationName=CODERED&#10;Subject Alternative Name: DNS:*.dev.friendzone.red, DNS:friendzone.red, DNS:192.0.2.1, DNS:bad..name"/>
+          <script id="other" output="commonName=unrelated.test"/></port>
+        </ports></host></nmaprun>"""
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            path = Path(temp_dir) / "tcp-services.xml"
+            path.write_text(xml, encoding="utf-8")
+            self.assertEqual(_certificate_domains(path), ("friendzone.red", "dev.friendzone.red"))
+
     def test_reads_responsive_and_unresponsive_host_discovery(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
             xml_path = Path(temp_dir) / "host-discovery.xml"

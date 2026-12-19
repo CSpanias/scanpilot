@@ -1,12 +1,14 @@
 import argparse
 import concurrent.futures
 import datetime as dt
+import ipaddress
 import json
 import os
 import queue
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -43,7 +45,7 @@ from .scanner import (
     target_directory_name,
 )
 from .reporting import summarize_service
-from .service_checks import ServiceCheck, _ftp_download, _nfs_exports, _nfs_mount_check, _rpc_rows, run_service_checks
+from .service_checks import ServiceCheck, _command_check, _ftp_download, _nfs_exports, _nfs_mount_check, _rpc_rows, run_service_checks
 from .targets import TargetError, load_targets, validate_target
 
 
@@ -502,8 +504,24 @@ def _print_checks(
         )
     nfs_shown = False
     displayed = 0
+    smb_139 = detected.get((139, "tcp"))
+    smb_445 = detected.get((445, "tcp"))
+    duplicate_smb = False
+    if (
+        smb_139 is not None and smb_445 is not None
+        and (139, "tcp") in ports and (445, "tcp") in ports
+        and smb_139.name in {"microsoft-ds", "netbios-ssn"}
+        and smb_445.name in {"microsoft-ds", "netbios-ssn"}
+        and (smb_139.port_guess, smb_139.smb_host_evidence)
+        == (smb_445.port_guess, smb_445.smb_host_evidence)
+    ):
+        first = summarize_service(smb_139, checks)
+        second = summarize_service(smb_445, checks)
+        duplicate_smb = first == second and first[0] in {"success", "negative"}
     for port, protocol in ports:
         service = detected.get((port, protocol), DetectedService(port, protocol, "unknown"))
+        if (port, protocol) == (139, "tcp") and duplicate_smb:
+            continue
         if service.name == "nfs" and (port, protocol) != nfs_parent:
             continue
         if (port, protocol) == nfs_parent and (
@@ -574,6 +592,120 @@ def _print_checks(
     if not displayed:
         console.print(Text("No additional automated checks for detected ports.", style="dim"))
     failures += len(parse_errors)
+    return failures
+
+
+def _prompt_fierce(
+    results: list[ScanResult], timeout: int, console: Console, errors: Console
+) -> int:
+    targets = [
+        (result, [service for service in result.services if service.name == "domain"])
+        for result in results
+    ]
+    targets = [(result, services) for result, services in targets if services]
+    if not targets:
+        return 0
+    _print_section(console, "Optional DNS Enumeration")
+    if not sys.stdin.isatty() or not console.is_terminal:
+        errors.print(Text.assemble(
+            ("[!]", "yellow"), " Fierce DNS enumeration skipped in non-interactive mode."
+        ))
+        return 0
+    failures = 0
+    for result, services in targets:
+        eligible = [service for service in services if service.port == 53]
+        if not eligible:
+            errors.print(Text.assemble(
+                ("[!]", "yellow"),
+                f" {result.target}: Fierce supports DNS port 53 only; enumeration skipped.",
+            ))
+            continue
+        console.print(Text(
+            f"{result.target}: Fierce may query discovered authoritative servers and "
+            "perform broader DNS enumeration, including nearby IP reverse lookups. "
+            "Only use an authorized domain."
+        ))
+        suggestion = result.certificate_domains[0] if result.certificate_domains else None
+        if result.certificate_domains:
+            console.print(Text(
+                f"Certificate domain hints: {', '.join(result.certificate_domains)} "
+                "(not verified DNS zones)."
+            ))
+        while True:
+            try:
+                prompt = (
+                    f"Domain for Fierce on {result.target} [{suggestion}] "
+                    "(Enter to use, - to skip): " if suggestion else
+                    f"Domain for Fierce on {result.target} (Enter to skip): "
+                )
+                domain = console.input(Text(prompt)).strip()
+            except EOFError:
+                errors.print(Text.assemble(("[-]", "red"), " Input ended; DNS enumeration skipped."))
+                return failures + 1
+            if domain == "-" or (not domain and suggestion is None):
+                domain = ""
+                break
+            if not domain:
+                domain = suggestion or ""
+            try:
+                domain = validate_target(domain)
+                try:
+                    ipaddress.ip_address(domain)
+                except ValueError:
+                    pass
+                else:
+                    raise TargetError("Enter a domain name, not an IP address")
+            except TargetError as exc:
+                errors.print(Text.assemble(("[!]", "yellow"), f" Invalid domain: {exc}"))
+                continue
+            break
+        if not domain:
+            continue
+        try:
+            addresses = socket.getaddrinfo(result.target, None, type=socket.SOCK_DGRAM)
+            server = addresses[0][4][0]
+        except (OSError, IndexError) as exc:
+            errors.print(Text.assemble(
+                ("[-]", "red"), f" {result.target}: Cannot resolve DNS server address: {exc}"
+            ))
+            failures += 1
+            continue
+        args = ["--domain", domain, "--dns-servers", server]
+        if not any(service.protocol == "udp" for service in eligible):
+            args.append("--tcp")
+        console.print(Text.assemble(
+            ("[*]", "cyan"), f" {result.target}: Running Fierce for {domain} via {server}"
+        ))
+        check = _command_check("DNS", "Fierce enumeration", "fierce", args, timeout)
+        evidence = result.directory / f"fierce-{domain}.txt"
+        try:
+            evidence.write_text(
+                f"Target: {result.target}\nDNS server: {server}\nDomain: {domain}\n"
+                f"Status: {check.status}\n\n{check.details}\n", encoding="utf-8"
+            )
+        except OSError as exc:
+            errors.print(Text.assemble(("[-]", "red"), f" Cannot write {evidence}: {exc}"))
+            failures += 1
+            continue
+        if check.status == "error":
+            errors.print(Text.assemble(
+                ("[-]", "red"), f" {result.target}: {_compact_output(check.details)}; evidence: {evidence}"
+            ))
+            failures += 1
+            continue
+        zone = re.search(r"^Zone:\s*(success|failure)\s*$", check.details, re.MULTILINE)
+        if zone is None:
+            errors.print(Text.assemble(
+                ("[-]", "red"), f" {result.target}: Unrecognized Fierce output; evidence: {evidence}"
+            ))
+            failures += 1
+            continue
+        found = len(re.findall(r"^Found:", check.details, re.MULTILINE))
+        console.print(Text.assemble(
+            ("●", "red") if zone.group(1) == "success" or found else ("!", "yellow"),
+            f" {domain}: Fierce reports zone transfer {zone.group(1)}; "
+            f"{found} subdomain(s) found; evidence: {evidence}",
+        ))
     return failures
 
 
@@ -1082,16 +1214,19 @@ def main(argv: list[str] | None = None) -> int:
                 if total_task is not None:
                     progress.update(total_task, advance=1, status=f"{processed_count}/{len(targets)}")
 
+    dns_failures = _prompt_fierce(completed_results, args.timeout, console, errors) if args.check else 0
     ffuf_failures = _prompt_ffuf(completed_results, args.wordlist, console, errors) if args.check else 0
     ftp_failures = _prompt_ftp_downloads(pending_ftp, args.timeout, console, errors) if args.check else 0
     discovery_error_count = discovery_errors.qsize()
-    has_errors = failures or discovery_error_count or check_failures or ffuf_failures or ftp_failures
+    has_errors = failures or discovery_error_count or check_failures or dns_failures or ffuf_failures or ftp_failures
     style = "yellow" if has_errors else "green"
     summary = f" Finished: {len(targets) - failures} completed, {failures} failed."
     if discovery_error_count:
         summary += f" Discovery errors: {discovery_error_count}."
     if check_failures:
         summary += f" Service check errors: {check_failures}."
+    if dns_failures:
+        summary += f" DNS enumeration errors: {dns_failures}."
     if ffuf_failures:
         summary += f" ffuf failures: {ffuf_failures}."
     if ftp_failures:

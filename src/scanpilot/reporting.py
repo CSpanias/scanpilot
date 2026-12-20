@@ -1,13 +1,13 @@
 import re
 from typing import Literal
 
-from .scanner import DetectedService
+from .scanner import DetectedService, ServiceObservation
 from .service_checks import ServiceCheck, _nfs_exports, _rpc_rows
 
 Status = Literal["success", "negative", "skipped", "error"]
 
 
-def _whatweb_summary(output: str) -> str | None:
+def _whatweb_summary(output: str, observation: ServiceObservation | None = None) -> str | None:
     output = output.removeprefix("Technology fingerprint:\n")
     first_line = output.splitlines()[0] if output.splitlines() else ""
     match = re.match(r"^\S+\s+\[([^]]+)\]\s*(.*)$", first_line)
@@ -31,6 +31,7 @@ def _whatweb_summary(output: str) -> str | None:
         return None
     parts.append(plugins[start:].strip())
     technologies: list[str] = []
+    duplicate_count = 0
     for part in filter(None, parts):
         plugin = re.fullmatch(r"([^\[\]]+)((?:\[[^\[\]]*\])*)", part)
         if not plugin:
@@ -39,8 +40,30 @@ def _whatweb_summary(output: str) -> str | None:
         if name.strip().lower() in {"country", "ip", "title", "cookies"}:
             continue
         items = re.findall(r"\[([^\[\]]*)\]", values)
+        if observation is not None:
+            scripts = {script.name: script.output.strip() for script in observation.scripts}
+            normalize = lambda text: re.sub(r"[^a-z0-9]", "", text.lower())
+            header = scripts.get("http-server-header", "")
+            version = normalize(observation.version)
+            if (
+                name.strip().lower() == "httpserver" and header
+                and len(items) == 1 and normalize(items[0]) == normalize(header)
+            ) or (
+                name.strip().lower() != "httpserver" and len(items) == 1
+                and normalize(name.strip()) and normalize(items[0])
+                and normalize(name.strip()) in version
+                and re.search(rf"(?<![\d.]){re.escape(items[0])}(?![\d.])", observation.version, re.IGNORECASE)
+            ) or (
+                not items and name.strip().lower() == scripts.get("http-title", "").lower()
+            ):
+                duplicate_count += 1
+                continue
         technologies.append(f"{name.strip()}: {'; '.join(items)}" if items else name.strip())
-    summary = "; ".join(technologies) if technologies else f"No technologies identified ({status})"
+    summary = (
+        "; ".join(technologies) if technologies else
+        "No additional technologies identified" if duplicate_count else
+        f"No technologies identified ({status})"
+    )
     if len(output.splitlines()) > 1:
         summary += "; additional output in evidence"
     return summary
@@ -114,7 +137,8 @@ def _smb_summary(output: str) -> str | None:
 
 
 def summarize_service(
-    service: DetectedService, checks: tuple[ServiceCheck, ...]
+    service: DetectedService, checks: tuple[ServiceCheck, ...],
+    observation: ServiceObservation | None = None,
 ) -> tuple[Status, str]:
     name = service.name
     if name == "nfs":
@@ -152,7 +176,7 @@ def summarize_service(
         if listing is not None:
             return listing.status, f"{check.details} {listing.summary or listing.details}"
     if name.startswith("http"):
-        summary = _whatweb_summary(check.details)
+        summary = _whatweb_summary(check.details, observation)
     elif name == "nfs" or host_exports:
         summary = _nfs_summary(check.details)
     elif name in {"rpcbind", "nlockmgr", "mountd"}:

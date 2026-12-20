@@ -373,6 +373,7 @@ class ScanWorkflowTests(unittest.TestCase):
              DetectedService(53, "udp", "domain", port_guess=True)),
         )
         self.assertEqual([item.services[0].service for item in detections], list(result.services))
+        self.assertEqual(result.displayed_services, tuple(item.services[0] for item in detections))
 
     def test_smb_host_evidence_reaches_results_and_version_callback(self) -> None:
         detections = []

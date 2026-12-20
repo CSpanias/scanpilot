@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from textwrap import dedent
@@ -39,6 +40,7 @@ from .scanner import (
     ScanError,
     ScanResult,
     ServiceDetection,
+    ServiceObservation,
     WebService,
     _web_url,
     load_saved_scan,
@@ -397,6 +399,43 @@ def _script_summary(script: NmapScript, version: str = "") -> str | None:
     return output
 
 
+def _ftp_listing_rows(lines: list[str]) -> Table:
+    table = Table(show_header=True, box=None, padding=(0, 2, 0, 0))
+    table.add_column("Name")
+    table.add_column("Size", justify="right")
+    table.add_column("Permissions")
+    for line in lines:
+        writable = line.endswith(" [NSE: writeable]")
+        line = line.removesuffix(" [NSE: writeable]")
+        windows = re.fullmatch(
+            r"\s*\d{2}-\d{2}-\d{2,4}\s+\d{1,2}:\d{2}(?:AM|PM)\s+(<DIR>|\d+)\s+(.+)",
+            line, re.IGNORECASE,
+        )
+        unix = re.fullmatch(
+            r"\s*([bcdlps-][rwxStTs-]{9}[+@.]?)\s+\d+\s+\S+\s+\S+\s+(\d+)\s+"
+            r"\S+\s+\S+\s+\S+\s+(.+)", line,
+        )
+        if windows:
+            size, name = windows.groups()
+            table.add_row(Text(_compact_output(name)), "dir" if size.upper() == "<DIR>" else size, "-")
+        elif unix:
+            permissions, size, name = unix.groups()
+            table.add_row(Text(_compact_output(name)), size, permissions + (" (NSE: writable)" if writable else ""))
+        else:
+            table.add_row(Text(_compact_output(line)), "-", "NSE: writable" if writable else "-")
+    return table
+
+
+def _ftp_nse_lines(script: NmapScript) -> list[str] | None:
+    lines = script.output.splitlines()
+    if not lines or not lines[0].startswith("Anonymous FTP login allowed"):
+        return None
+    return [
+        line for line in lines[1:]
+        if line.strip() and not line.startswith(("Only ", "Can't get directory listing:"))
+    ]
+
+
 def _print_services(target: str, detection: ServiceDetection, console: Console) -> None:
     protocol = detection.protocol.upper()
     heading = Text(f"\n[{target} | {protocol} Version and Default Scripts]\n", style="bold cyan")
@@ -426,6 +465,21 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
             Text(_compact_output(item.version) or "-"),
         )
         for script in item.scripts:
+            ftp_lines = _ftp_nse_lines(script) if script.name == "ftp-anon" else None
+            if ftp_lines is not None:
+                listing = _ftp_listing_rows(ftp_lines[:20]) if ftp_lines else None
+                extras = [
+                    _compact_output(line) for line in script.output.splitlines()[1:]
+                    if line.startswith(("Only ", "Can't get directory listing:"))
+                ]
+                if len(ftp_lines) > 20:
+                    extras.append("More entries in Nmap evidence")
+                parts = [Text(_compact_output(script.output.splitlines()[0]))]
+                if listing is not None:
+                    parts.append(listing)
+                parts.extend(Text(extra) for extra in extras)
+                table.add_row("", Text("Script: ftp-anon"), Group(*parts))
+                continue
             summary = _script_summary(script, item.version)
             if summary is None:
                 continue
@@ -585,6 +639,10 @@ def _print_checks(
             failures += 1
 
     detected = {(service.port, service.protocol): service for service in result.services}
+    observations = {
+        (item.service.port, item.service.protocol): item for item in result.displayed_services
+        if not _is_low_priority_table_port(item.service)
+    }
     parse_errors: set[str] = set()
     ports: list[tuple[int, Literal["tcp", "udp"]]] = [(port, "tcp") for port in result.tcp_open] + [
         (port, "udp") for port in result.udp_open
@@ -608,6 +666,7 @@ def _print_checks(
         )
     nfs_shown = False
     displayed = 0
+    duplicates_hidden = False
     smb_139 = detected.get((139, "tcp"))
     smb_445 = detected.get((445, "tcp"))
     duplicate_smb = False
@@ -653,7 +712,60 @@ def _print_checks(
             for check in checks
         ):
             continue
-        status, details = summarize_service(service, checks)
+        observation = observations.get((port, protocol))
+        if service.name == "ftp":
+            login = next((check for check in checks if check.service == f"FTP {port}/tcp"), None)
+            listing = next((check for check in checks if check.service == f"FTP listing {port}/tcp"), None)
+            if login is not None and login.status == "success":
+                script = next((
+                    script for script in observation.scripts
+                    if script.name == "ftp-anon" and _ftp_nse_lines(script) is not None
+                ), None) if observation else None
+                duplicate_login = (
+                    script is not None and login.username == "anonymous"
+                )
+                if not duplicate_login:
+                    console.print(Text.assemble(
+                        ("●", "red"), f" {port}/tcp      ftp          {_compact_output(login.details)}"
+                    ))
+                    displayed += 1
+                else:
+                    duplicates_hidden = True
+                if listing is not None and listing.status == "success":
+                    lines = [] if listing.details == "Empty directory." else listing.details.splitlines()
+                    if script is not None:
+                        nse_lines = _ftp_nse_lines(script)
+                        seen = Counter(
+                            " ".join(line.removesuffix(" [NSE: writeable]").split())
+                            for line in (nse_lines or [])[:20]
+                        )
+                        new_lines = []
+                        for line in lines:
+                            key = " ".join(line.split())
+                            if seen[key]:
+                                seen[key] -= 1
+                                duplicates_hidden = True
+                            else:
+                                new_lines.append(line)
+                        lines = new_lines
+                    if lines:
+                        console.print(Padding(_ftp_listing_rows(lines[:20]), (0, 0, 0, 2), expand=False))
+                        if len(lines) > 20:
+                            console.print(Text(f"  {len(lines) - 20} more FTP entries; see service-checks.txt"))
+                        displayed += 1
+                    elif script is None or not _ftp_nse_lines(script):
+                        console.print(Text("  FTP directory is empty."))
+                        displayed += 1
+                elif listing is not None:
+                    errors.print(Text.assemble(
+                        ("!", "yellow"), f" {port}/tcp      ftp          {_compact_output(listing.summary or listing.details)}"
+                    ))
+                    displayed += 1
+                continue
+        status, details = summarize_service(service, checks, observation)
+        if service.name.startswith("http") and status == "success" and details == "No additional technologies identified":
+            duplicates_hidden = True
+            continue
         if status == "error" and details.startswith("Could not interpret tool output"):
             if service.name == "nfs" or (
                 service.name == "mountd" and not any(check.service == "RPC" for check in checks)
@@ -694,7 +806,11 @@ def _print_checks(
             parse_errors.add("NFS")
         displayed += 1
     if not displayed:
-        console.print(Text("No additional automated checks for detected ports.", style="dim"))
+        message = (
+            "No new additional check findings; see service-checks.txt for full results."
+            if duplicates_hidden else "No additional automated checks for detected ports."
+        )
+        console.print(Text(message, style="dim"))
     failures += len(parse_errors)
     return failures
 

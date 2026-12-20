@@ -81,6 +81,7 @@ class ScanResult:
     services: tuple[DetectedService, ...] = ()
     certificate_domains: tuple[str, ...] = ()
     scanned_address: str | None = None
+    displayed_services: tuple[ServiceObservation, ...] = ()
 
 
 def _web_url(target: str, service: WebService) -> str:
@@ -651,6 +652,7 @@ def scan_target(
         on_progress=on_progress,
     )
     tcp_services = _read_services(directory / "tcp-services.xml", "tcp") if tcp_open else ()
+    displayed_services: list[ServiceObservation] = []
     if tcp_open and on_services is not None:
         observations, scripts = _read_observations(directory / "tcp-services.xml", "tcp")
         inferred = {
@@ -664,6 +666,7 @@ def scan_target(
         observed_ports = {item.service.port for item in observations}
         missing = tuple(port for port in tcp_open if port not in observed_ports)
         on_services(ServiceDetection("tcp", observations, scripts, missing))
+        displayed_services.extend(observations)
     web_services = _web_services(tcp_services)
 
     udp_open: tuple[int, ...] = ()
@@ -720,6 +723,7 @@ def scan_target(
                 observed_ports = {item.service.port for item in observations}
                 missing = tuple(port for port in udp_open if port not in observed_ports)
                 on_services(ServiceDetection("udp", observations, scripts, missing))
+                displayed_services.extend(observations)
 
     return ScanResult(
         target=target,
@@ -731,4 +735,5 @@ def scan_target(
         services=(*tcp_services, *udp_services),
         certificate_domains=_certificate_domains(directory / "tcp-services.xml") if tcp_open else (),
         scanned_address=_read_scanned_address(directory / "tcp-ports.xml"),
+        displayed_services=tuple(displayed_services),
     )

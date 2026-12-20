@@ -7,13 +7,116 @@ from unittest.mock import patch
 
 from rich.console import Console
 
-from scanpilot.cli import _print_checks, _print_result
+from scanpilot.cli import _print_checks, _print_result, _print_services
 from scanpilot.reporting import summarize_service
-from scanpilot.scanner import DetectedService, ScanResult
+from scanpilot.scanner import DetectedService, NmapScript, ScanResult, ServiceDetection, ServiceObservation
 from scanpilot.service_checks import ServiceCheck
 
 
 class ServiceOutputTests(unittest.TestCase):
+    def test_devel_ftp_and_http_render_new_information_without_duplicate_listings(self) -> None:
+        listing = (
+            "03-18-17  01:06AM       <DIR>          aspnet_client\n"
+            "03-17-17  04:37PM                  689 iisstart.htm\n"
+            "03-17-17  04:37PM               184946 welcome.png"
+        )
+        ftp = DetectedService(21, "tcp", "ftp")
+        http = DetectedService(80, "tcp", "http")
+        observations = (
+            ServiceObservation(ftp, "Microsoft ftpd", (
+                NmapScript("ftp-anon", "Anonymous FTP login allowed (FTP code 230)\n" + listing),
+            )),
+            ServiceObservation(http, "Microsoft IIS httpd 7.5", (
+                NmapScript("http-server-header", "Microsoft-IIS/7.5"),
+                NmapScript("http-title", "IIS7"),
+            )),
+        )
+        checks = (
+            ServiceCheck("FTP 21/tcp", "Checking anonymous login", "success",
+                         "Login accepted for anonymous.", username="anonymous"),
+            ServiceCheck("FTP listing 21/tcp", "Listing top-level entries", "success",
+                         listing, "Top-level listing"),
+            ServiceCheck(
+                "HTTP 80/tcp", "Identifying web technologies", "success",
+                "Technology fingerprint:\nhttp://devel:80 [200 OK] "
+                "HTTPServer[Microsoft-IIS/7.5], Microsoft-IIS[7.5], Under Construction, X-Powered-By[ASP.NET]",
+            ),
+        )
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("devel", Path(temp_dir), (21, 80), (), (), (), (ftp, http),
+                                displayed_services=observations)
+            console = Console(file=output, width=200)
+            _print_services("devel", ServiceDetection("tcp", observations), console)
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                failures = _print_checks(result, 15, console, Console(file=io.StringIO()), lambda *_: None)
+            evidence = (Path(temp_dir) / "service-checks.txt").read_text(encoding="utf-8")
+        text = output.getvalue()
+        self.assertEqual(failures, 0)
+        self.assertEqual(text.count("aspnet_client"), 1)
+        self.assertEqual(text.count("iisstart.htm"), 1)
+        self.assertIn("Name", text)
+        self.assertIn("Permissions", text)
+        self.assertIn("184946", text)
+        additional = text.split("Script output may be", 1)[1]
+        self.assertNotIn("Login accepted", additional)
+        self.assertNotIn("Microsoft-IIS", additional)
+        self.assertIn("Under Construction", additional)
+        self.assertIn("X-Powered-By: ASP.NET", additional)
+        self.assertIn(listing, evidence)
+
+    def test_ftp_changed_entries_and_unrecognized_formats_are_not_suppressed(self) -> None:
+        service = DetectedService(21, "tcp", "ftp")
+        old = "-rw-r--r-- 1 user group 10 Dec 20 2025 old.txt"
+        new = "-rw-rw-rw- 1 user group 20 Dec 20 2025 new file.txt"
+        observation = ServiceObservation(service, scripts=(
+            NmapScript("ftp-anon", "Anonymous FTP login allowed (FTP code 230)\n" + old + " [NSE: writeable]"),
+        ))
+        checks = (
+            ServiceCheck("FTP 21/tcp", "Checking anonymous login", "success", "accepted", username="anonymous"),
+            ServiceCheck("FTP listing 21/tcp", "Listing top-level entries", "success",
+                         old + "\n" + new + "\nproprietary listing"),
+        )
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("host", Path(temp_dir), (21,), (), (), (), (service,),
+                                displayed_services=(observation,))
+            with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                _print_checks(result, 15, Console(file=output, width=160),
+                              Console(file=io.StringIO()), lambda *_: None)
+        text = output.getvalue()
+        self.assertNotIn("old.txt", text)
+        self.assertIn("new file.txt", text)
+        self.assertIn("-rw-rw-rw-", text)
+        self.assertIn("proprietary listing", text)
+
+    def test_ftp_new_login_and_listing_errors_remain_visible(self) -> None:
+        service = DetectedService(21, "tcp", "ftp")
+        observation = ServiceObservation(service, scripts=(
+            NmapScript("ftp-anon", "Anonymous FTP login allowed (FTP code 230)"),
+        ))
+        for username, status in (("ftp", "success"), ("anonymous", "error")):
+            with self.subTest(username=username, status=status), tempfile.TemporaryDirectory(
+                dir=Path(__file__).parent
+            ) as temp_dir:
+                checks = (
+                    ServiceCheck("FTP 21/tcp", "Checking anonymous login", "success",
+                                 f"Login accepted for {username}.", username=username),
+                    ServiceCheck("FTP listing 21/tcp", "Listing", status,
+                                 "permission denied" if status == "error" else "new entry"),
+                )
+                output, error = io.StringIO(), io.StringIO()
+                result = ScanResult("host", Path(temp_dir), (21,), (), (), (), (service,),
+                                    displayed_services=(observation,))
+                with patch("scanpilot.cli.run_service_checks", return_value=checks):
+                    _print_checks(result, 15, Console(file=output, width=160),
+                                  Console(file=error, width=160), lambda *_: None)
+                if status == "error":
+                    self.assertIn("permission denied", error.getvalue())
+                else:
+                    self.assertIn("Login accepted for ftp", output.getvalue())
+                    self.assertIn("new entry", output.getvalue())
+
     def test_nfs_copy_and_retained_mount_are_reported(self) -> None:
         checks = (
             ServiceCheck("NFS", "Listing", "success", "Export list for remote:\n/share *"),

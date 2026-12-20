@@ -28,7 +28,7 @@ class FollowupTests(unittest.TestCase):
         self.login = ServiceCheck("FTP 21/tcp", "Login", "success", "accepted", username="ftp")
         self.download = ServiceCheck("FTP download 21/tcp", "Downloading files", "success", "raw details", "done")
 
-    def run_followups(self, answers, *, results=None, pending=None, interactive=True, **kwargs):
+    def run_followups(self, *, results=None, pending=None, **kwargs):
         params = dict(
             run_ffuf=lambda *args: self.root / "ffuf-http-80.json",
             download_ftp=lambda *args: self.download,
@@ -36,19 +36,15 @@ class FollowupTests(unittest.TestCase):
             ffuf_request_errors=lambda output: 0,
         )
         params.update(kwargs)
-        with (
-            patch("scanpilot.followups.sys.stdin.isatty", return_value=interactive),
-            patch.object(self.console, "input", side_effect=answers),
-        ):
+        with patch.object(self.console, "input", side_effect=AssertionError("unexpected prompt")):
             return run_followups(
                 [self.result] if results is None else results,
                 [(self.result, self.login)] if pending is None else pending,
                 self.wordlist, 100, 2, self.console, self.errors, **params,
             )
 
-    def test_all_prompts_before_shared_concurrent_execution_and_evidence(self):
+    def test_automatic_shared_concurrent_execution_and_evidence(self):
         owner = threading.get_ident()
-        answer_count = 0
         active = 0
         peak = 0
         started = set()
@@ -57,16 +53,9 @@ class FollowupTests(unittest.TestCase):
         evidence = self.root / "service-checks.txt"
         evidence.write_text("original\n", encoding="utf-8")
 
-        def answer(prompt):
-            nonlocal answer_count
-            self.assertEqual(threading.get_ident(), owner)
-            answer_count += 1
-            return ("yes", "", "y")[answer_count - 1]
-
         def work(kind):
             nonlocal active, peak
             self.assertNotEqual(threading.get_ident(), owner)
-            self.assertEqual(answer_count, 3)
             with lock:
                 active += 1
                 peak = max(peak, active)
@@ -81,13 +70,16 @@ class FollowupTests(unittest.TestCase):
             self.assertEqual((result, service, wordlist), (self.result, self.web, self.wordlist))
             return self.root / "ffuf-http-80.json"
 
-        def ftp(target, port, username, directory, timeout):
+        def ftp(target, port, username, directory, timeout, password):
             work("ftp")
-            self.assertEqual((target, port, username, directory, timeout), ("example.test", 21, "ftp", self.root, 15))
+            self.assertEqual(
+                (target, port, username, directory, timeout, password),
+                ("example.test", 21, "ftp", self.root, 15, "anonymous@"),
+            )
             return self.download
 
         counts = self.run_followups(
-            answer, run_ffuf=ffuf, download_ftp=ftp,
+            run_ffuf=ffuf, download_ftp=ftp,
             parse_ffuf=lambda output: [("http://example.test/a\nb", 200, 3)],
             ffuf_request_errors=lambda output: 2,
         )
@@ -98,18 +90,14 @@ class FollowupTests(unittest.TestCase):
         self.assertIn("2 request error(s)", self.stdout.getvalue())
         self.assertIn("evidence:", self.stdout.getvalue())
 
-    def test_declined_noninteractive_and_winrm_skipped(self):
-        calls = []
-        run = lambda *args: calls.append(args)
+    def test_winrm_ports_are_skipped_automatically(self):
         result = ScanResult("host", self.root, (80, 5985), (), (), (self.web, WebService(5985, "http")))
-        self.assertEqual(self.run_followups(["", "n"], results=[result], run_ffuf=run, download_ftp=run), (0, 0))
-        self.assertEqual(calls, [])
-        self.assertIn("Skipped ffuf for http://host:80.", self.stdout.getvalue())
-        self.assertIn("Skipped FTP download from example.test:21.", self.stdout.getvalue())
-        self.assertEqual(self.run_followups([], interactive=False, run_ffuf=run, download_ftp=run), (0, 0))
-        self.assertEqual(calls, [])
-        self.assertIn("ffuf prompts skipped in non-interactive mode", self.stderr.getvalue())
-        self.assertIn("FTP download prompts skipped in non-interactive mode", self.stderr.getvalue())
+        calls = []
+        self.assertEqual(self.run_followups(
+            results=[result], pending=[],
+            run_ffuf=lambda *args: calls.append(args[1].port) or self.root / "output.json",
+        ), (0, 0))
+        self.assertEqual(calls, [80])
 
     def test_ftp_result_is_separated_from_preceding_output(self):
         displayed = threading.Event()
@@ -119,41 +107,17 @@ class FollowupTests(unittest.TestCase):
         def download(*args):
             self.assertTrue(displayed.wait(5))
             return self.download
-        counts = self.run_followups(["y", "", "y"], parse_ffuf=parse, download_ftp=download)
+        counts = self.run_followups(parse_ffuf=parse, download_ftp=download)
         self.assertEqual(counts, (0, 0))
         self.assertIn("http://example.test/a [200] 3 bytes\n\n[+] done", self.stdout.getvalue())
 
-    def test_wordlist_retry_change_and_skip(self):
-        second = WebService(443, "https")
-        result = ScanResult("host", self.root, (80, 443), (), (), (self.web, second))
-        calls = []
-        counts = self.run_followups(
-            ["bad", "y", "missing", str(self.wordlist), "yes", "-", "n"],
-            results=[result], run_ffuf=lambda *args: calls.append(args) or self.root / "out.json",
-        )
-        self.assertEqual(counts, (0, 0))
-        self.assertEqual(calls, [(result, self.web, self.wordlist)])
-        self.assertIn("Wordlist not found", self.stderr.getvalue())
-        self.assertIn("ffuf scan skipped", self.stdout.getvalue())
-        self.assertIn("Please enter y or n", self.stdout.getvalue())
-
-    def test_eof_retains_approved_work_and_stops_all_other_prompts(self):
-        calls = []
-        def answer(prompt):
-            if len(calls) == 2:
-                raise EOFError
-            calls.append(prompt)
-            return ("y", "")[len(calls) - 1]
-        second = ScanResult("other", self.root, (443,), (), (), (WebService(443, "https"),))
-        ran = []
-        counts = self.run_followups(
-            answer, results=[self.result, second],
-            run_ffuf=lambda *args: ran.append("ffuf") or self.root / "out.json",
-            download_ftp=lambda *args: ran.append("ftp"),
-        )
+    def test_missing_wordlist_does_not_block_ftp_download(self):
+        self.wordlist.unlink()
+        downloads = []
+        counts = self.run_followups(download_ftp=lambda *args: downloads.append(args) or self.download)
         self.assertEqual(counts, (1, 0))
-        self.assertEqual(ran, ["ffuf"])
-        self.assertIn("Input ended", self.stderr.getvalue())
+        self.assertEqual(len(downloads), 1)
+        self.assertIn("wordlist not found", self.stderr.getvalue())
 
     def test_failures_are_independent_and_failed_download_evidence_is_retained(self):
         second = ScanResult("other", self.root, (443,), (), (), (WebService(443, "https"),))
@@ -165,7 +129,7 @@ class FollowupTests(unittest.TestCase):
         def parse(output):
             raise ValueError("bad output")
         counts = self.run_followups(
-            ["y", "", "y", "", "y"], results=[self.result, second],
+            results=[self.result, second],
             run_ffuf=ffuf, parse_ffuf=parse, download_ftp=lambda *args: failed,
         )
         self.assertEqual(counts, (2, 1))
@@ -176,12 +140,12 @@ class FollowupTests(unittest.TestCase):
     def test_ftp_exceptions_and_evidence_write_failure_are_independent(self):
         other = ServiceCheck("FTP 2121/tcp", "Login", "success", "accepted", username="anonymous")
         absent = ScanResult("absent", self.root / "absent", (), (), ())
-        def ftp(target, port, username, directory, timeout):
+        def ftp(target, port, username, directory, timeout, password):
             if port == 21:
                 raise OSError("download failed")
             return ServiceCheck("FTP download 2121/tcp", "Downloading files", "success", "ok")
         counts = self.run_followups(
-            ["y", "y"], results=[], pending=[(self.result, self.login), (absent, other)], download_ftp=ftp,
+            results=[], pending=[(self.result, self.login), (absent, other)], download_ftp=ftp,
         )
         self.assertEqual(counts, (0, 2))
         self.assertIn("download failed", self.stderr.getvalue())
@@ -191,13 +155,12 @@ class FollowupTests(unittest.TestCase):
         def ffuf(*args):
             raise RuntimeError("unexpected failure")
         with self.assertRaisesRegex(RuntimeError, "unexpected failure"):
-            self.run_followups(["y", ""], pending=[], run_ffuf=ffuf)
+            self.run_followups(pending=[], run_ffuf=ffuf)
 
     def test_duplicate_evidence_and_invalid_login_are_not_executed(self):
         calls = []
         invalid = ServiceCheck("FTP 22/tcp", "Login", "success", "accepted")
         counts = self.run_followups(
-            ["y", "", "y", "", "y", "y"],
             results=[self.result, self.result],
             pending=[(self.result, invalid), (self.result, self.login), (self.result, self.login)],
             run_ffuf=lambda *args: calls.append("ffuf") or self.root / "out.json",
@@ -227,24 +190,18 @@ class FollowupTests(unittest.TestCase):
         )
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             scheduler = FollowupScheduler(executor, self.console, self.errors, **params)
-            with (
-                patch("scanpilot.followups.sys.stdin.isatty", return_value=True),
-                patch.object(self.console, "input", side_effect=["y", ""]),
-            ):
+            with patch.object(self.console, "input", side_effect=AssertionError("unexpected prompt")):
                 initial = collect_followups([self.result], [], self.wordlist, 100, self.console, self.errors)
             self.assertEqual(events, [])
-            events.append(("service and DNS approvals", 0))
+            events.append(("planned", 0))
             batch = scheduler.submit(initial)
             other = executor.submit(lambda: (events.append(("service", 0)), barrier.wait()))
             self.assertEqual(scheduler.finish(batch), (0, 0))
             other.result()
-            self.assertEqual(events[0], ("service and DNS approvals", 0))
+            self.assertEqual(events[0], ("planned", 0))
 
             subdomain = ScanResult("sub.example.test", self.root, (443,), (), (), (WebService(443, "https"),))
-            with (
-                patch("scanpilot.followups.sys.stdin.isatty", return_value=True),
-                patch.object(self.console, "input", side_effect=["y", "", "y"]),
-            ):
+            with patch.object(self.console, "input", side_effect=AssertionError("unexpected prompt")):
                 later = collect_followups([subdomain], [(self.result, self.login)], self.wordlist, 100, self.console, self.errors)
             self.assertNotIn(("ffuf", 443), events)
             batch = scheduler.submit(later)
@@ -258,23 +215,7 @@ class FollowupTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scheduler.finish(duplicate)
 
-    def test_eof_during_ftp_preserves_earlier_approvals(self):
-        calls = []
-        other = ServiceCheck("FTP 2121/tcp", "Login", "success", "accepted", username="ftp")
-        def answers(prompt):
-            if calls:
-                raise EOFError
-            calls.append(prompt)
-            return "y"
-        downloaded = []
-        counts = self.run_followups(
-            answers, results=[], pending=[(self.result, self.login), (self.result, other)],
-            download_ftp=lambda *args: downloaded.append(args[1]) or self.download,
-        )
-        self.assertEqual(counts, (0, 1))
-        self.assertEqual(downloaded, [21])
-
-    def test_shared_pool_caps_three_approved_jobs(self):
+    def test_shared_pool_caps_three_automatic_jobs(self):
         lock = threading.Lock()
         barrier = threading.Barrier(2, timeout=5)
         active = started = peak = 0
@@ -298,7 +239,7 @@ class FollowupTests(unittest.TestCase):
             work()
             return self.download
         counts = self.run_followups(
-            ["y", "", "y", "", "y"], results=[result], run_ffuf=ffuf, download_ftp=ftp,
+            results=[result], run_ffuf=ffuf, download_ftp=ftp,
         )
         self.assertEqual(counts, (0, 0))
         self.assertEqual((started, peak), (3, 2))
@@ -312,11 +253,11 @@ class FollowupTests(unittest.TestCase):
             if path.name == "service-checks.txt" and args and args[0] == "a":
                 append_threads.append(threading.get_ident())
             return real_open(path, *args, **kwargs)
-        def ftp(target, port, username, directory, timeout):
+        def ftp(target, port, username, directory, timeout, password):
             return ServiceCheck(f"FTP download {port}/tcp", "Downloading files", "success", f"details {port}")
         with patch.object(Path, "open", monitored_open):
             counts = self.run_followups(
-                ["y", "y"], results=[], pending=[(self.result, self.login), (self.result, other)],
+                results=[], pending=[(self.result, self.login), (self.result, other)],
                 download_ftp=ftp,
             )
         self.assertEqual(counts, (0, 0))
@@ -324,6 +265,25 @@ class FollowupTests(unittest.TestCase):
         evidence = (self.root / "service-checks.txt").read_text()
         self.assertIn("details 21\n", evidence)
         self.assertIn("details 2121\n", evidence)
+
+    def test_ftp_password_is_propagated_without_exposing_it_in_plan_repr(self):
+        login = ServiceCheck(
+            "FTP 21/tcp", "Login", "success", "accepted",
+            username="anonymous", ftp_password="IEUser@",
+        )
+        plan = collect_followups([], [(self.result, login)], self.wordlist, 100, self.console, self.errors)
+        self.assertNotIn("IEUser@", repr(plan))
+        downloads = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            scheduler = FollowupScheduler(
+                executor, self.console, self.errors,
+                run_ffuf=lambda *args: self.root / "output.json",
+                download_ftp=lambda *args: downloads.append(args) or self.download,
+                parse_ffuf=lambda output: [], ffuf_request_errors=lambda output: 0,
+            )
+            self.assertEqual(scheduler.finish(scheduler.submit(plan)), (0, 0))
+        self.assertEqual(downloads[0][2], "anonymous")
+        self.assertEqual(downloads[0][5], "IEUser@")
 
 
 if __name__ == "__main__":

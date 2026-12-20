@@ -82,6 +82,7 @@ class ScanResult:
     certificate_domains: tuple[str, ...] = ()
     scanned_address: str | None = None
     displayed_services: tuple[ServiceObservation, ...] = ()
+    observations: tuple[ServiceObservation, ...] = ()
 
 
 def _web_url(target: str, service: WebService) -> str:
@@ -416,19 +417,23 @@ def load_saved_scan(
     validate_xml(directory / "tcp-ports.xml", "tcp", 65535)
     tcp_open, _ = _read_ports(directory / "tcp-ports.xml", "tcp")
     tcp_services: tuple[DetectedService, ...] = ()
+    tcp_observations: tuple[ServiceObservation, ...] = ()
     if tcp_open:
         validate_xml(directory / "tcp-services.xml", "tcp", len(tcp_open), tcp_open)
         tcp_services = _read_services(directory / "tcp-services.xml", "tcp")
+        tcp_observations, _ = _read_observations(directory / "tcp-services.xml", "tcp")
 
     udp_open: tuple[int, ...] = ()
     udp_ambiguous: tuple[int, ...] = ()
     udp_services: tuple[DetectedService, ...] = ()
+    udp_observations: tuple[ServiceObservation, ...] = ()
     if udp:
         validate_xml(directory / "udp-ports.xml", "udp", udp_top_ports)
         udp_open, udp_ambiguous = _read_ports(directory / "udp-ports.xml", "udp")
         if udp_open:
             validate_xml(directory / "udp-services.xml", "udp", len(udp_open), udp_open)
             udp_services = _read_services(directory / "udp-services.xml", "udp")
+            udp_observations, _ = _read_observations(directory / "udp-services.xml", "udp")
 
     return ScanResult(
         target=target,
@@ -440,6 +445,7 @@ def load_saved_scan(
         services=(*tcp_services, *udp_services),
         certificate_domains=_certificate_domains(directory / "tcp-services.xml") if tcp_open else (),
         scanned_address=_read_scanned_address(directory / "tcp-ports.xml"),
+        observations=(*tcp_observations, *udp_observations),
     )
 
 
@@ -652,9 +658,12 @@ def scan_target(
         on_progress=on_progress,
     )
     tcp_services = _read_services(directory / "tcp-services.xml", "tcp") if tcp_open else ()
+    tcp_observations, tcp_scripts = (
+        _read_observations(directory / "tcp-services.xml", "tcp") if tcp_open else ((), ())
+    )
     displayed_services: list[ServiceObservation] = []
     if tcp_open and on_services is not None:
-        observations, scripts = _read_observations(directory / "tcp-services.xml", "tcp")
+        observations, scripts = tcp_observations, tcp_scripts
         inferred = {
             service.port: service for service in tcp_services
             if service.smb_host_evidence or service.ftp_script_evidence or service.port_guess
@@ -672,6 +681,7 @@ def scan_target(
     udp_open: tuple[int, ...] = ()
     udp_ambiguous: tuple[int, ...] = ()
     udp_services: tuple[DetectedService, ...] = ()
+    udp_observations: tuple[ServiceObservation, ...] = ()
     if udp:
         udp_args = [
             "-sU",
@@ -713,8 +723,9 @@ def scan_target(
         )
         if udp_open:
             udp_services = _read_services(directory / "udp-services.xml", "udp")
+            udp_observations, udp_scripts = _read_observations(directory / "udp-services.xml", "udp")
             if on_services is not None:
-                observations, scripts = _read_observations(directory / "udp-services.xml", "udp")
+                observations, scripts = udp_observations, udp_scripts
                 inferred = {service.port: service for service in udp_services if service.port_guess}
                 observations = tuple(
                     replace(item, service=inferred[item.service.port]) if item.service.port in inferred else item
@@ -736,4 +747,5 @@ def scan_target(
         certificate_domains=_certificate_domains(directory / "tcp-services.xml") if tcp_open else (),
         scanned_address=_read_scanned_address(directory / "tcp-ports.xml"),
         displayed_services=tuple(displayed_services),
+        observations=(*tcp_observations, *udp_observations),
     )

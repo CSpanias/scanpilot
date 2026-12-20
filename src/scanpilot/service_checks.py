@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Literal
 
@@ -16,6 +16,8 @@ from .scanner import DetectedService, ScanResult, WebService, _web_url
 
 @dataclass(frozen=True)
 class ServiceCheck:
+    """Check result; ftp_password is the accepted credential for subsequent FTP actions."""
+
     service: str
     action: str
     status: Literal["success", "negative", "skipped", "error"]
@@ -27,6 +29,8 @@ class ServiceCheck:
     nfs_context: str | None = None
     nfs_mount_mode: Literal["rw", "ro"] | None = None
     nfs_copy_path: str | None = None
+    nmap_evidence: bool = False
+    ftp_password: str | None = field(default=None, repr=False)
 
 
 def _nfs_exports(output: str) -> list[tuple[str, str]] | None:
@@ -388,44 +392,60 @@ def _nfs_mount_check(
     )
 
 
-def _ftp_check(target: str, service: DetectedService, timeout: int) -> ServiceCheck:
+def _ftp_check(
+    target: str, service: DetectedService, timeout: int, retry_ftp_anonymous: bool = False,
+) -> ServiceCheck:
     label = f"FTP {service.port}/tcp"
-    action = "Checking anonymous login"
+    action = "Checking FTP login"
     if service.tls or service.name == "ftps":
         return ServiceCheck(label, action, "skipped", "FTPS requires a TLS-capable client.")
 
     denied: list[str] = []
-    for username in ("anonymous", "ftp"):
+    for username in (("anonymous", "ftp") if retry_ftp_anonymous else ("ftp",)):
         client = ftplib.FTP()
         try:
             client.connect(target, service.port, timeout=timeout)
+        except (ftplib.Error, OSError, EOFError, UnicodeError) as exc:
+            client.close()
+            return ServiceCheck(label, action, "error", "\n".join([*denied, f"{username}: {exc}"]))
+        try:
             client.login(username, "anonymous@")
         except ftplib.error_perm as exc:
             if not str(exc).startswith("530"):
-                return ServiceCheck(label, action, "error", f"{username}: {exc}")
+                return ServiceCheck(label, action, "error", "\n".join([*denied, f"{username}: {exc}"]))
             denied.append(f"{username}: {exc}")
         except (ftplib.Error, OSError, EOFError, UnicodeError) as exc:
-            return ServiceCheck(label, action, "error", f"{username}: {exc}")
+            return ServiceCheck(label, action, "error", "\n".join([*denied, f"{username}: {exc}"]))
         else:
             return ServiceCheck(
-                label, action, "success", f"Login accepted for {username}.", username=username
+                label, action, "success",
+                "\n".join([*denied, f"Login accepted for {username}."]),
+                username=username, ftp_password="anonymous@",
             )
         finally:
             client.close()
+    if not retry_ftp_anonymous:
+        return ServiceCheck(
+            label, action, "skipped",
+            "\n".join(denied) + "\nAnonymous login inconclusive; anonymous was not retried.",
+        )
     return ServiceCheck(label, action, "negative", "\n".join(denied))
 
 
-def _ftp_listing(target: str, port: int, username: str, timeout: int) -> ServiceCheck:
+def _ftp_listing(
+    target: str, port: int, username: str, timeout: int, password: str = "anonymous@",
+) -> ServiceCheck:
     label, action = f"FTP listing {port}/tcp", "Listing top-level entries"
     client = ftplib.FTP()
     lines: list[str] = []
     try:
         client.connect(target, port, timeout=timeout)
-        client.login(username, "anonymous@")
+        client.login(username, password)
         client.retrlines("LIST", lines.append)
     except (ftplib.Error, OSError, EOFError, UnicodeError) as exc:
         message = f"FTP listing failed: {exc}"
-        return ServiceCheck(label, action, "error", message, message)
+        details = message + ("\nPartial listing:\n" + "\n".join(lines) if lines else "")
+        return ServiceCheck(label, action, "error", details, message)
     finally:
         client.close()
     summary = "Top-level listing: " + ("; ".join(lines[:5]) if lines else "empty")
@@ -435,7 +455,8 @@ def _ftp_listing(target: str, port: int, username: str, timeout: int) -> Service
 
 
 def _ftp_download(
-    target: str, port: int, username: str, directory: Path, timeout: int
+    target: str, port: int, username: str, directory: Path, timeout: int,
+    password: str = "anonymous@",
 ) -> ServiceCheck:
     label, action = f"FTP download {port}/tcp", "Downloading files"
     executable = shutil.which("wget")
@@ -450,7 +471,7 @@ def _ftp_download(
         "--no-parent", "--no-host-directories",
         "--no-verbose", f"--timeout={timeout}", "--tries=1",
         f"--directory-prefix={destination}", f"--ftp-user={username}",
-        "--ftp-password=anonymous@", f"ftp://{host}:{port}/",
+        f"--ftp-password={password}", f"ftp://{host}:{port}/",
     ]
     try:
         destination.mkdir()
@@ -510,8 +531,38 @@ ServiceCheckKind = Literal[
 
 
 @dataclass(frozen=True)
+class FtpNseEvidence:
+    """Historical Nmap output and, when demonstrably available, its complete listing."""
+
+    output: str
+    listing: tuple[str, ...] | None
+
+
+def _ftp_nse_evidence(result: ScanResult, service: DetectedService) -> FtpNseEvidence | None:
+    for observation in result.observations:
+        observed = observation.service
+        if (observed.protocol, observed.port) != (service.protocol, service.port) or observed.tls:
+            continue
+        for script in observation.scripts:
+            lines = script.output.splitlines()
+            if (
+                script.name != "ftp-anon" or not lines
+                or not re.fullmatch(r"Anonymous FTP login allowed \(FTP code 230\)", lines[0])
+            ):
+                continue
+            listing = lines[1:]
+            # A header alone can mean an empty listing, maxlist=0, or a failed LIST.
+            complete = bool(listing) and all(
+                line.strip() and not line.startswith(("Only ", "Can't get directory listing:"))
+                for line in listing
+            )
+            return FtpNseEvidence(script.output, tuple(listing) if complete else None)
+    return None
+
+
+@dataclass(frozen=True)
 class ServiceCheckPlanItem:
-    """One selectable action. Follow-up items always require separate approval."""
+    """One action; cached FTP evidence is historical and may be stale."""
 
     kind: ServiceCheckKind
     target: str
@@ -521,6 +572,9 @@ class ServiceCheckPlanItem:
     username: str | None = None
     export: str | None = None
     details: str | None = None
+    ftp_evidence: FtpNseEvidence | None = None
+    retry_ftp_anonymous: bool = False
+    ftp_password: str | None = field(default=None, repr=False)
 
     @property
     def key(self) -> tuple[object, ...]:
@@ -537,21 +591,28 @@ class ServiceCheckPlanItem:
         return key + (self.service.name,) if self.kind == "skipped" else key
 
 
-def plan_service_checks(result: ScanResult) -> tuple[ServiceCheckPlanItem, ...]:
-    """Plan initial actions without executing network requests or prompting."""
+def plan_service_checks(
+    result: ScanResult, retry_ftp_anonymous: bool = False,
+) -> tuple[ServiceCheckPlanItem, ...]:
+    """Plan without network access; cached Nmap evidence may be stale.
+
+    Retry anonymous only on explicit request and only when Nmap did not confirm it.
+    """
     items: list[ServiceCheckPlanItem] = []
     seen: set[tuple[object, ...]] = set()
     for service in result.services:
         name, port, protocol = service.name, service.port, service.protocol
         label = f"{name.upper()} {port}/{protocol}"
         details = None
+        ftp_evidence = None
         if protocol == "tcp" and name.startswith("http"):
             kind, action = "http-whatweb", "Identifying web technologies"
         elif protocol == "tcp" and (name == "ftps" or (name == "ftp" and service.tls)):
-            kind, label, action = "skipped", f"FTP {port}/tcp", "Checking anonymous login"
+            kind, label, action = "skipped", f"FTP {port}/tcp", "Checking FTP login"
             details = "FTPS requires a TLS-capable client."
         elif protocol == "tcp" and name == "ftp":
-            kind, label, action = "ftp-login", f"FTP {port}/tcp", "Checking anonymous login"
+            kind, label, action = "ftp-login", f"FTP {port}/tcp", "Checking FTP login"
+            ftp_evidence = _ftp_nse_evidence(result, service)
         elif name in {"nfs", "mountd"}:
             kind, label, action = "nfs-exports", "NFS", "Listing exports"
         elif name in {"rpcbind", "nlockmgr"}:
@@ -570,7 +631,10 @@ def plan_service_checks(result: ScanResult) -> tuple[ServiceCheckPlanItem, ...]:
                 action, details = "Login", "Credentials required; see Nmap output."
             else:
                 action, details = "Service check", "No automated check; see Nmap output."
-        item = ServiceCheckPlanItem(kind, result.target, label, action, service, details=details)
+        item = ServiceCheckPlanItem(
+            kind, result.target, label, action, service, details=details,
+            ftp_evidence=ftp_evidence, retry_ftp_anonymous=retry_ftp_anonymous,
+        )
         if item.key not in seen:
             items.append(item)
             seen.add(item.key)
@@ -581,10 +645,10 @@ def plan_service_check_followups(
     completed: Iterable[tuple[ServiceCheckPlanItem, ServiceCheck]],
     planned: Iterable[ServiceCheckPlanItem],
 ) -> tuple[ServiceCheckPlanItem, ...]:
-    """Plan, but do not approve or execute, follow-ups to successful actions.
+    """Plan, but do not execute, follow-ups to successful actions.
 
-    Pass all previously planned or approved items in ``planned``, including
-    unselected items, to avoid proposing them again. Pair each result with the
+    Pass all previously planned items in ``planned`` to avoid proposing them
+    again. Pair each result with the
     exact item that produced it; malformed and failed results have no follow-up.
     """
     completed = tuple(completed)
@@ -602,6 +666,8 @@ def plan_service_check_followups(
             candidates.append(ServiceCheckPlanItem(
                 "ftp-listing", item.target, f"FTP listing {item.service.port}/tcp",
                 "Listing top-level entries", item.service, username=check.username,
+                ftp_evidence=item.ftp_evidence if check.username == "anonymous" else None,
+                ftp_password=check.ftp_password,
             ))
         elif item.kind == "rpc-list":
             rows = _rpc_rows(check.details)
@@ -654,10 +720,31 @@ def execute_service_check(item: ServiceCheckPlanItem, timeout: int) -> ServiceCh
         raise ValueError(f"{kind} requires a service")
     port = service.port
     if kind == "ftp-login":
-        return _ftp_check(target, service, timeout)
+        if service.tls or service.name == "ftps":
+            return ServiceCheck(label, action, "skipped", "FTPS requires a TLS-capable client.")
+        if item.ftp_evidence is not None:
+            return ServiceCheck(
+                label, action, "success",
+                "Reused Nmap ftp-anon evidence (historical; may be stale):\n" + item.ftp_evidence.output,
+                username="anonymous", ftp_password="IEUser@",
+            )
+        return _ftp_check(target, service, timeout, item.retry_ftp_anonymous)
     if kind == "ftp-listing":
         if not item.username:
             raise ValueError("ftp-listing requires a username")
+        if service.tls or service.name == "ftps":
+            return ServiceCheck(label, action, "skipped", "FTPS requires a TLS-capable client.")
+        if (
+            not service.tls and service.name == "ftp" and item.username == "anonymous"
+            and item.ftp_evidence is not None and item.ftp_evidence.listing is not None
+        ):
+            lines = item.ftp_evidence.listing
+            summary = "Top-level listing from Nmap (historical; may be stale): " + "; ".join(lines[:5])
+            if len(lines) > 5:
+                summary += f"; {len(lines) - 5} more entries; see service-checks.txt"
+            return ServiceCheck(label, action, "success", "\n".join(lines), summary, nmap_evidence=True)
+        if item.ftp_password is not None:
+            return _ftp_listing(target, port, item.username, timeout, item.ftp_password)
         return _ftp_listing(target, port, item.username, timeout)
     if kind == "http-whatweb":
         scheme: Literal["http", "https"] = (
@@ -698,9 +785,15 @@ def run_service_checks(
     on_start: Callable[[str, str], None],
     on_result: Callable[[ServiceCheck], None],
     mount_check: Callable[[str, str, int], ServiceCheck] | None = None,
+    retry_ftp_anonymous: bool = False,
 ) -> tuple[ServiceCheck, ...]:
     checks: list[ServiceCheck] = []
     host_checks: set[str] = set()
+    ftp_items = {
+        item.key: item for item in plan_service_checks(result, retry_ftp_anonymous)
+        if item.kind in {"ftp-login", "skipped"} and item.service is not None
+        and item.service.name in {"ftp", "ftps"}
+    }
 
     def record(check: ServiceCheck) -> None:
         checks.append(check)
@@ -738,12 +831,16 @@ def run_service_checks(
                 check = ServiceCheck(label, action, "success", f"Technology fingerprint:\n{check.details}")
             record(check)
         elif protocol == "tcp" and name in {"ftp", "ftps"}:
-            on_start(label, "Checking anonymous login")
-            check = _ftp_check(result.target, service, timeout)
+            on_start(label, "Checking FTP login")
+            kind = "skipped" if service.tls or name == "ftps" else "ftp-login"
+            key = ServiceCheckPlanItem(kind, result.target, label, "", service).key
+            item = ftp_items[key]
+            check = execute_service_check(item, timeout)
             record(check)
-            if check.status == "success" and check.username is not None:
+            followups = plan_service_check_followups(((item, check),), (item,))
+            for followup in followups:
                 on_start(label, "Listing top-level entries")
-                record(_ftp_listing(result.target, port, check.username, timeout))
+                record(execute_service_check(followup, timeout))
         elif name in {"nfs", "mountd"}:
             check_nfs()
         elif name in {"rpcbind", "nlockmgr"}:

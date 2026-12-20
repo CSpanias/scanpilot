@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 from rich.console import Console
 
-from scanpilot.scanner import DetectedService, ScanResult
+from scanpilot.scanner import DetectedService, NmapScript, ScanResult, ServiceObservation
 from scanpilot.cli import _nfs_inspector
 from scanpilot.service_checks import (
     ServiceCheck, ServiceCheckPlanItem, _command_check, _ftp_check, _ftp_download, _ftp_listing, _nfs_command,
@@ -27,6 +27,119 @@ from scanpilot.service_checks import (
 class ServiceCheckPlanningTests(unittest.TestCase):
     def result(self, *services: DetectedService, target: str = "remote") -> ScanResult:
         return ScanResult(target, Path("test"), (), (), (), (), services)
+
+    def ftp_result(self, output: str, port: int = 21) -> ScanResult:
+        service = DetectedService(port, "tcp", "ftp")
+        observation = ServiceObservation(service, scripts=(NmapScript("ftp-anon", output),))
+        return ScanResult("remote", Path("test"), (port,), (), (), (), (service,),
+                          observations=(observation,))
+
+    def test_complete_nse_listing_reused_without_connections_even_with_retry(self) -> None:
+        output = "Anonymous FTP login allowed (FTP code 230)\n-rw-r--r-- 1 ftp ftp 3 Jan 01 2024 a\nentry b"
+        result = self.ftp_result(output)
+        with patch("scanpilot.service_checks.ftplib.FTP") as client:
+            item, = plan_service_checks(result, retry_ftp_anonymous=True)
+            login = execute_service_check(item, 5)
+            listing, = plan_service_check_followups(((item, login),), (item,))
+            check = execute_service_check(listing, 5)
+            legacy = run_service_checks(result, 5, lambda *_: None, lambda _: None)
+        client.assert_not_called()
+        self.assertEqual(login.username, "anonymous")
+        self.assertEqual(login.ftp_password, "IEUser@")
+        self.assertIn(output, login.details)
+        self.assertIn("may be stale", login.details)
+        self.assertEqual(check.details, "\n".join(output.splitlines()[1:]))
+        self.assertIn("may be stale", check.summary)
+        self.assertEqual(legacy[1], check)
+
+    def test_incomplete_nse_listing_is_refreshed_using_nse_credentials(self) -> None:
+        header = "Anonymous FTP login allowed (FTP code 230)"
+        for suffix in ("", "\nOnly 20 shown. Use --script-args ftp-anon.maxlist=-1 to see all.",
+                       "\nfile\nOnly 1 shown. Use --script-args ftp-anon.maxlist=-1 to see all.",
+                       "\nCan't get directory listing: 550 denied"):
+            with self.subTest(suffix=suffix):
+                result = self.ftp_result(header + suffix)
+                item, = plan_service_checks(result)
+                login = execute_service_check(item, 5)
+                self.assertIn(header + suffix, login.details)
+                listing, = plan_service_check_followups(((item, login),), (item,))
+                client = MagicMock()
+                client.retrlines.side_effect = lambda _cmd, callback: callback("fresh")
+                with patch("scanpilot.service_checks.ftplib.FTP", return_value=client):
+                    check = execute_service_check(listing, 5)
+                client.login.assert_called_once_with("anonymous", "IEUser@")
+                self.assertEqual(check.details, "fresh")
+
+    def test_inconclusive_nse_only_tries_ftp_unless_retry_enabled(self) -> None:
+        for output in ("", "Anonymous FTP login denied", "Anonymous FTP login allowed",
+                       "Anonymous FTP login allowed (FTP code 530)"):
+            with self.subTest(output=output):
+                result = self.ftp_result(output)
+                client = MagicMock()
+                client.login.side_effect = ftplib.error_perm("530 denied")
+                with patch("scanpilot.service_checks.ftplib.FTP", return_value=client):
+                    item, = plan_service_checks(result)
+                    check = execute_service_check(item, 5)
+                client.login.assert_called_once_with("ftp", "anonymous@")
+                self.assertEqual(check.status, "skipped")
+                self.assertIn("inconclusive", check.details)
+        first, second = MagicMock(), MagicMock()
+        first.login.side_effect = ftplib.error_perm("530 denied")
+        with patch("scanpilot.service_checks.ftplib.FTP", side_effect=[first, second]):
+            item, = plan_service_checks(self.ftp_result(""), retry_ftp_anonymous=True)
+            check = execute_service_check(item, 5)
+        first.login.assert_called_once_with("anonymous", "anonymous@")
+        second.login.assert_called_once_with("ftp", "anonymous@")
+        self.assertEqual(check.username, "ftp")
+        listing, = plan_service_check_followups(((item, check),), (item,))
+        self.assertIsNone(listing.ftp_evidence)
+        with patch("scanpilot.service_checks._ftp_listing") as listing_helper:
+            execute_service_check(listing, 5)
+        listing_helper.assert_called_once_with("remote", 21, "ftp", 5, "anonymous@")
+
+    def test_explicit_retry_propagates_accepted_anonymous_password(self) -> None:
+        login_client, listing_client = MagicMock(), MagicMock()
+        def authenticate(username, password):
+            if (username, password) != ("anonymous", "anonymous@"):
+                raise ftplib.error_perm("530 denied")
+        login_client.login.side_effect = authenticate
+        listing_client.login.side_effect = authenticate
+        listing_client.retrlines.side_effect = lambda _cmd, callback: callback("fresh")
+        with patch("scanpilot.service_checks.ftplib.FTP", side_effect=[login_client, listing_client]):
+            item, = plan_service_checks(self.ftp_result(""), retry_ftp_anonymous=True)
+            login = execute_service_check(item, 5)
+            listing, = plan_service_check_followups(((item, login),), (item,))
+            check = execute_service_check(listing, 5)
+        self.assertEqual(login.username, "anonymous")
+        self.assertEqual(login.ftp_password, "anonymous@")
+        self.assertEqual(check.details, "fresh")
+        listing_client.login.assert_called_once_with("anonymous", "anonymous@")
+        with (tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
+              patch("scanpilot.service_checks.shutil.which", return_value="wget"),
+              patch("scanpilot.service_checks.subprocess.run") as run):
+            run.return_value = subprocess.CompletedProcess([], 0)
+            _ftp_download("remote", 21, login.username, Path(temp), 5, login.ftp_password)
+        self.assertIn("--ftp-password=anonymous@", run.call_args.args[0])
+
+    def test_evidence_is_port_protocol_and_tls_specific(self) -> None:
+        service = DetectedService(21, "tcp", "ftp")
+        good = "Anonymous FTP login allowed (FTP code 230)\nfile"
+        observations = (
+            ServiceObservation(DetectedService(22, "tcp", "ftp"), scripts=(NmapScript("ftp-anon", good),)),
+            ServiceObservation(DetectedService(21, "udp", "ftp"), scripts=(NmapScript("ftp-anon", good),)),
+            ServiceObservation(DetectedService(21, "tcp", "ftp", tls=True), scripts=(NmapScript("ftp-anon", good),)),
+        )
+        result = ScanResult("remote", Path("test"), (), (), (), (), (service,), observations=observations)
+        item, = plan_service_checks(result)
+        self.assertIsNone(item.ftp_evidence)
+        tls_result = self.ftp_result(good)
+        tls_result = ScanResult("remote", Path("test"), (), (), (), (),
+                                (DetectedService(21, "tcp", "ftp", tls=True),),
+                                observations=tls_result.observations)
+        with patch("scanpilot.service_checks.ftplib.FTP") as client:
+            tls_item, = plan_service_checks(tls_result)
+            self.assertEqual(execute_service_check(tls_item, 5).status, "skipped")
+        client.assert_not_called()
 
     def test_initial_plan_is_unique_and_has_no_side_effects(self) -> None:
         services = (
@@ -78,7 +191,7 @@ class ServiceCheckPlanningTests(unittest.TestCase):
                 label, action, "success", "PONG" if program == "redis-cli" else "output"
             )
             checks = [execute_service_check(item, 7) for item in items]
-        ftp.assert_called_once_with("2001:db8::1", services[0], 7)
+        ftp.assert_called_once_with("2001:db8::1", services[0], 7, False)
         listing.assert_not_called()
         mount.assert_not_called()
         calls = [(call.args[2], call.args[3]) for call in command.call_args_list]
@@ -277,7 +390,7 @@ class ServiceCheckTests(unittest.TestCase):
             "192.0.2.10", Path("test"), (21, 22), (), (), (),
             (DetectedService(21, "tcp", "ftp"), DetectedService(22, "tcp", "ssh")),
         )
-        login = ServiceCheck("FTP 21/tcp", "Login", "success", "accepted", username="ftp")
+        login = ServiceCheck("FTP 21/tcp", "Checking FTP login", "success", "accepted", username="ftp")
         with (
             patch("scanpilot.service_checks._ftp_check", return_value=login),
             patch("scanpilot.service_checks.ftplib.FTP", return_value=client),
@@ -295,11 +408,15 @@ class ServiceCheckTests(unittest.TestCase):
 
     def test_ftp_listing_failure_is_explicit(self) -> None:
         client = MagicMock()
-        client.retrlines.side_effect = ftplib.error_perm("550 denied")
+        def partial(_command, callback):
+            callback("partial entry")
+            raise ftplib.error_perm("550 denied")
+        client.retrlines.side_effect = partial
         with patch("scanpilot.service_checks.ftplib.FTP", return_value=client):
             check = _ftp_listing("192.0.2.10", 21, "anonymous", 10)
         self.assertEqual(check.status, "error")
         self.assertIn("550 denied", check.details)
+        self.assertIn("partial entry", check.details)
         client.close.assert_called_once()
 
     def test_smb_checks_each_port_with_empty_credentials(self) -> None:
@@ -331,7 +448,7 @@ class ServiceCheckTests(unittest.TestCase):
         first, second = MagicMock(), MagicMock()
         first.login.side_effect = ftplib.error_perm("530 Login incorrect")
         with patch("scanpilot.service_checks.ftplib.FTP", side_effect=[first, second]):
-            check = _ftp_check("192.0.2.10", DetectedService(2121, "tcp", "ftp"), 10)
+            check = _ftp_check("192.0.2.10", DetectedService(2121, "tcp", "ftp"), 10, True)
 
         self.assertEqual(check.status, "success")
         self.assertIn("ftp", check.details)
@@ -352,6 +469,16 @@ class ServiceCheckTests(unittest.TestCase):
         self.assertIn("timed out", check.details)
         self.assertEqual(tls.status, "skipped")
         factory.assert_called_once()
+
+    def test_retry_preserves_rejection_when_alternate_connection_fails(self) -> None:
+        first, second = MagicMock(), MagicMock()
+        first.login.side_effect = ftplib.error_perm("530 denied")
+        second.connect.side_effect = TimeoutError("timed out")
+        with patch("scanpilot.service_checks.ftplib.FTP", side_effect=[first, second]):
+            check = _ftp_check("remote", DetectedService(21, "tcp", "ftp"), 5, True)
+        self.assertEqual(check.status, "error")
+        self.assertIn("anonymous: 530 denied", check.details)
+        self.assertIn("ftp: timed out", check.details)
 
     def test_real_ftp_login_against_local_server(self) -> None:
         class Handler(socketserver.StreamRequestHandler):
@@ -377,7 +504,7 @@ class ServiceCheckTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
         self.assertEqual(check.status, "success")
-        self.assertIn("anonymous", check.details)
+        self.assertEqual(check.username, "ftp")
 
     def test_ftp_download_uses_successful_identity_and_reports_partial_failure(self) -> None:
         with (
@@ -396,6 +523,18 @@ class ServiceCheckTests(unittest.TestCase):
         self.assertEqual(check.status, "error")
         self.assertIn("incomplete", check.summary)
         self.assertIn("ftp-2121-download.log", check.summary)
+
+    def test_ftp_download_uses_nse_password_for_anonymous(self) -> None:
+        with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
+            patch("scanpilot.service_checks.shutil.which", return_value="wget"),
+            patch("scanpilot.service_checks.subprocess.run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0)
+            check = _ftp_download("remote", 21, "anonymous", Path(temp), 5, "IEUser@")
+        self.assertEqual(check.status, "success")
+        self.assertIn("--ftp-user=anonymous", run.call_args.args[0])
+        self.assertIn("--ftp-password=IEUser@", run.call_args.args[0])
 
     def test_ftp_download_skips_rejected_logins_and_reports_missing_wget(self) -> None:
         result = ScanResult(
@@ -1029,6 +1168,32 @@ class ServiceCheckTests(unittest.TestCase):
         compile(run.call_args_list[1].args[0][5], "<sudo script>", "exec")
         pause.assert_called_once()
         resume.assert_called_once()
+
+    def test_preapproved_nfs_sudo_never_reads_from_terminal(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True)
+        data = {
+            "service": "NFS mount", "action": "Inspecting /share",
+            "status": "success", "details": "mount evidence", "summary": "/share: empty",
+        }
+        with (
+            tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp,
+            patch("scanpilot.cli.sys.platform", "linux"),
+            patch("scanpilot.cli.os.geteuid", return_value=1000, create=True),
+            patch("scanpilot.cli.os.getuid", return_value=1000, create=True),
+            patch("scanpilot.cli.os.getgid", return_value=1000, create=True),
+            patch("scanpilot.cli.os.getgroups", return_value=[1000], create=True),
+            patch("scanpilot.cli.shutil.which", return_value="/usr/bin/sudo"),
+            patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
+            patch("scanpilot.cli.subprocess.run", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(data), "",
+            )) as run,
+        ):
+            check = _nfs_inspector(console, lambda: None, lambda: None, Path(temp), preapproved=True)(
+                "remote", "/share", 15,
+            )
+        self.assertEqual(check.status, "success")
+        self.assertEqual(run.call_args.args[0][:4], ["/usr/bin/sudo", "-n", "--", sys.executable])
+        self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
     def test_root_is_asked_before_retaining_a_mount(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True)

@@ -22,12 +22,62 @@ from scanpilot.scanner import (
     _run_nmap,
     _tcp_response_reason,
     _web_services,
+    load_saved_scan,
     scan_target,
     target_directory_name,
 )
 
 
 class NmapXmlTests(unittest.TestCase):
+    def test_saved_scan_retains_script_observations_independent_of_display(self) -> None:
+        from scanpilot.service_checks import execute_service_check, plan_service_checks
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            directory = Path(temp_dir)
+            (directory / "tcp-ports.xml").write_text(
+                '<nmaprun args="nmap remote"><scaninfo protocol="tcp" numservices="65535"/>'
+                '<host><ports><port protocol="tcp" portid="21"><state state="open"/>'
+                '</port></ports></host><runstats><finished exit="success"/></runstats></nmaprun>',
+                encoding="utf-8",
+            )
+            (directory / "tcp-services.xml").write_text(
+                '<nmaprun args="nmap -sC -sV remote"><scaninfo protocol="tcp" numservices="1" services="21"/>'
+                '<host><ports><port protocol="tcp" portid="21"><state state="open"/>'
+                '<service name="ftp" method="probed"/><script id="ftp-anon" '
+                'output="Anonymous FTP login allowed (FTP code 230)&#10;file"/>'
+                '</port></ports></host><runstats><finished exit="success"/></runstats></nmaprun>',
+                encoding="utf-8",
+            )
+            result = load_saved_scan("remote", directory, False, 100)
+            self.assertEqual(result.displayed_services, ())
+            self.assertEqual(result.observations[0].scripts[0].output,
+                             "Anonymous FTP login allowed (FTP code 230)\nfile")
+            with patch("scanpilot.service_checks.ftplib.FTP") as client:
+                check = execute_service_check(plan_service_checks(result)[0], 5)
+            client.assert_not_called()
+            self.assertEqual(check.username, "anonymous")
+
+    def test_scan_retains_service_observations_without_display_callback(self) -> None:
+        def fake_nmap(**kwargs):
+            output = kwargs["output_base"]
+            if output.name == "host-discovery":
+                xml = '<nmaprun><runstats><hosts up="0" down="1" total="1"/></runstats></nmaprun>'
+            else:
+                script = ('<script id="ftp-anon" output="Anonymous FTP login allowed '
+                          '(FTP code 230)&#10;file"/>') if output.name == "tcp-services" else ""
+                xml = ('<nmaprun><host><ports><port protocol="tcp" portid="21">'
+                       '<state state="open"/><service name="ftp" method="probed"/>'
+                       f'{script}</port></ports></host></nmaprun>')
+            output.with_suffix(".xml").write_text(xml, encoding="utf-8")
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            with (patch("scanpilot.scanner.shutil.which", return_value="nmap"),
+                  patch("scanpilot.scanner._run_nmap", side_effect=fake_nmap)):
+                result = scan_target(target="remote", directory=Path(temp_dir) / "target",
+                                     timing=3, timeout=60, udp=False, udp_top_ports=100)
+        self.assertEqual(result.displayed_services, ())
+        self.assertEqual(result.observations[0].scripts[0].name, "ftp-anon")
+
     def test_reads_actual_scanned_ip_from_nmap_host(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
             path = Path(temp_dir) / "tcp-ports.xml"

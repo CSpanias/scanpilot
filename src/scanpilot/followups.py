@@ -1,16 +1,7 @@
-"""Approval-first scheduling for optional follow-up scans.
-
-Call ``collect_followups`` during each approval stage, before starting that
-stage's jobs. Create one ``FollowupScheduler`` with the caller's shared
-executor and the CLI's ``_run_ffuf``, ``_ftp_download``, ``_ffuf_results`` and
-``_ffuf_request_errors``. Submit each plan with ``scheduler.submit(plan)``;
-call ``scheduler.finish(batch)`` on the caller thread after its futures finish.
-This also permits the initial batch to share an executor with other job types.
-"""
+"""Schedule web enumeration and FTP downloads alongside service checks."""
 
 import concurrent.futures
 import re
-import sys
 from pathlib import Path
 from typing import Callable, NamedTuple, Sequence
 
@@ -28,7 +19,7 @@ class FollowupFailures(NamedTuple):
 
 class FollowupPlan(NamedTuple):
     ffuf: tuple[tuple[ScanResult, WebService, Path], ...]
-    ftp: tuple[tuple[ScanResult, int, str], ...]
+    ftp: tuple[tuple[ScanResult, int, ServiceCheck], ...]
     timeout: int
     failures: FollowupFailures
 
@@ -36,17 +27,6 @@ class FollowupPlan(NamedTuple):
 class FollowupBatch(NamedTuple):
     futures: dict[concurrent.futures.Future, tuple[str, ScanResult, WebService | int]]
     failures: FollowupFailures
-
-
-def _section(console: Console, title: str) -> None:
-    console.print(Text(f"\n[{title}]\n", style="bold cyan"))
-
-
-def _input(console: Console, prompt: str) -> str:
-    try:
-        return console.input(Text(prompt))
-    finally:
-        console.print()
 
 
 def _compact(value: str) -> str:
@@ -63,118 +43,54 @@ def collect_followups(
     console: Console,
     errors: Console,
 ) -> FollowupPlan:
-    """Collect approvals on the calling thread without submitting any work.
-
-    EOF stops all remaining prompts but retains already approved jobs.  A
-    non-interactive invocation reports skips.
-    """
+    """Plan all applicable web scans and downloads without prompting."""
     web = [
         (result, service) for result in results for service in result.web_services
         if service.port not in {5985, 5986, 47001}
     ]
-    interactive = sys.stdin.isatty() and console.is_terminal
     ffuf_failures = ftp_failures = 0
     ffuf_plan: list[tuple[ScanResult, WebService, Path]] = []
-    ftp_plan: list[tuple[ScanResult, int, str]] = []
-    # Existing runners derive filenames from these paths, so duplicates would
-    # overwrite evidence even if they did not happen to run concurrently.
+    ftp_plan: list[tuple[ScanResult, int, ServiceCheck]] = []
     evidence_paths: set[Path] = set()
-    ended = False
 
     if web:
-        _section(console, "Web Enumeration")
-        if not interactive:
+        if not wordlist.is_file():
             errors.print(Text.assemble(
-                ("[!]", "yellow"), " Web services detected; ffuf prompts skipped in non-interactive mode."
+                ("[-]", "red"), f" ffuf wordlist not found: {wordlist}; use --wordlist to select one."
             ))
+            ffuf_failures += len(web)
         else:
             for result, service in web:
                 url = _web_url(result.target, service)
-                try:
-                    while True:
-                        answer = _input(console, f"Run ffuf against {url}? [y/N]: ").strip().lower()
-                        if answer in {"", "n", "no", "y", "yes"}:
-                            break
-                        console.print(Text("Please enter y or n.", style="yellow"))
-                        console.print()
-                    if answer not in {"y", "yes"}:
-                        console.print(Text(f"Skipped ffuf for {url}.", style="dim"))
-                        continue
-                    selected = wordlist
-                    while True:
-                        path = _input(
-                            console, f"Wordlist [{selected}] (Enter to use, path to change, - to skip): "
-                        ).strip()
-                        if path == "-":
-                            console.print(Text.assemble(("[!]", "yellow"), " ffuf scan skipped."))
-                            console.print()
-                            break
-                        if path:
-                            try:
-                                selected = Path(path).expanduser()
-                            except (RuntimeError, ValueError) as exc:
-                                errors.print(Text.assemble(("[-]", "red"), f" Invalid wordlist path: {exc}"))
-                                console.print()
-                                continue
-                        if not selected.is_file():
-                            errors.print(Text.assemble(("[!]", "yellow"), f" Wordlist not found: {selected}"))
-                            console.print()
-                            continue
-                        evidence = (result.directory / f"ffuf-{service.scheme}-{service.port}.json").resolve()
-                        if evidence in evidence_paths:
-                            ffuf_failures += 1
-                            errors.print(Text.assemble(("!", "yellow"), f" {url}: duplicate evidence path {evidence}; skipped."))
-                        else:
-                            evidence_paths.add(evidence)
-                            ffuf_plan.append((result, service, selected))
-                            console.print(Text.assemble(("[*]", "cyan"), f" ffuf approved for {url}"))
-                        console.print()
-                        break
-                except EOFError:
-                    errors.print(Text.assemble(("[-]", "red"), " Input ended; remaining follow-up prompts skipped."))
+                evidence = (result.directory / f"ffuf-{service.scheme}-{service.port}.json").resolve()
+                if evidence in evidence_paths:
                     ffuf_failures += 1
-                    ended = True
-                    break
+                    errors.print(Text.assemble(("!", "yellow"), f" {url}: duplicate evidence path {evidence}; skipped."))
+                else:
+                    evidence_paths.add(evidence)
+                    ffuf_plan.append((result, service, wordlist))
 
     if pending_ftp:
-        _section(console, "Optional FTP Downloads")
-        if not interactive:
-            errors.print(Text.assemble(("[!]", "yellow"), " FTP download prompts skipped in non-interactive mode."))
-        elif not ended:
-            for result, login in pending_ftp:
-                try:
-                    match = re.fullmatch(r"FTP (\d+)/tcp", login.service)
-                    port = int(match.group(1)) if match else 0
-                    if login.status != "success" or not login.username or not 1 <= port <= 65535:
-                        raise ValueError("FTP download requires a successful login identity and port")
-                except ValueError as exc:
-                    ftp_failures += 1
-                    errors.print(Text.assemble(("[-]", "red"), f" Invalid FTP login: {exc}"))
-                    continue
-                try:
-                    while True:
-                        answer = _input(
-                            console, f"Download all accessible FTP files from {result.target}:{port} "
-                            "(no total time or size limit)? [y/N]: "
-                        ).strip().lower()
-                        if answer in {"", "n", "no", "y", "yes"}:
-                            break
-                        console.print(Text("Please enter y or n.", style="yellow"))
-                except EOFError:
-                    errors.print(Text.assemble(("[-]", "red"), " Input ended; FTP downloads skipped."))
-                    ftp_failures += 1
-                    break
-                if answer not in {"y", "yes"}:
-                    console.print(Text(f"Skipped FTP download from {result.target}:{port}.", style="dim"))
-                    continue
-                evidence = (result.directory / f"ftp-{port}-download.log").resolve()
-                if evidence in evidence_paths:
-                    ftp_failures += 1
-                    errors.print(Text.assemble(("[-]", "red"), f" Duplicate FTP evidence path {evidence}; skipped."))
-                    continue
-                evidence_paths.add(evidence)
-                ftp_plan.append((result, port, login.username))
-                console.print(Text.assemble(("[*]", "cyan"), f" FTP download queued for {result.target}:{port}"))
+        for result, login in pending_ftp:
+            match = re.fullmatch(r"FTP (\d+)/tcp", login.service)
+            port = int(match.group(1)) if match else 0
+            if login.status != "success" or not login.username or not 1 <= port <= 65535:
+                ftp_failures += 1
+                errors.print(Text.assemble(
+                    ("[-]", "red"), " Invalid FTP login: download requires a successful login identity and port."
+                ))
+                continue
+            evidence = (result.directory / f"ftp-{port}-download.log").resolve()
+            if evidence in evidence_paths:
+                ftp_failures += 1
+                errors.print(Text.assemble(("[-]", "red"), f" Duplicate FTP evidence path {evidence}; skipped."))
+                continue
+            evidence_paths.add(evidence)
+            ftp_plan.append((result, port, login))
+            console.print(Text.assemble(
+                ("[*]", "cyan"), f" FTP download queued for {result.target}:{port} "
+                "(no total time or size limit)"
+            ))
 
     return FollowupPlan(tuple(ffuf_plan), tuple(ftp_plan), timeout, FollowupFailures(ffuf_failures, ftp_failures))
 
@@ -189,7 +105,7 @@ class FollowupScheduler:
         errors: Console,
         *,
         run_ffuf: Callable[[ScanResult, WebService, Path], Path],
-        download_ftp: Callable[[str, int, str, Path, int], ServiceCheck],
+        download_ftp: Callable[[str, int, str, Path, int, str], ServiceCheck],
         parse_ffuf: Callable[[Path], list[tuple[str, int, int]]],
         ffuf_request_errors: Callable[[Path], int],
     ) -> None:
@@ -212,7 +128,7 @@ class FollowupScheduler:
                 continue
             self._evidence_paths.add(path)
             futures[self.executor.submit(self.run_ffuf, result, service, selected)] = ("ffuf", result, service)
-        for result, port, username in plan.ftp:
+        for result, port, login in plan.ftp:
             path = (result.directory / f"ftp-{port}-download.log").resolve()
             if path in self._evidence_paths:
                 ftp_failures += 1
@@ -220,7 +136,8 @@ class FollowupScheduler:
                 continue
             self._evidence_paths.add(path)
             futures[self.executor.submit(
-                self.download_ftp, result.target, port, username, result.directory, min(plan.timeout, 15)
+                self.download_ftp, result.target, port, login.username, result.directory, min(plan.timeout, 15),
+                login.ftp_password if login.ftp_password is not None else "anonymous@",
             )] = ("ftp", result, port)
         batch = FollowupBatch(futures, FollowupFailures(ffuf_failures, ftp_failures))
         self._batches[id(batch)] = batch
@@ -295,7 +212,7 @@ def run_followups(
     errors: Console,
     *,
     run_ffuf: Callable[[ScanResult, WebService, Path], Path],
-    download_ftp: Callable[[str, int, str, Path, int], ServiceCheck],
+    download_ftp: Callable[[str, int, str, Path, int, str], ServiceCheck],
     parse_ffuf: Callable[[Path], list[tuple[str, int, int]]],
     ffuf_request_errors: Callable[[Path], int],
 ) -> FollowupFailures:

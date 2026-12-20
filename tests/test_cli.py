@@ -38,7 +38,7 @@ friendzone.red. 604800 IN SOA localhost. root.localhost. 2 604800 86400 2419200 
 
 
 class DNSPlanningTests(unittest.TestCase):
-    def test_domain_and_individual_approvals_are_collected_without_executing_checks(self) -> None:
+    def test_dns_checks_use_certificate_domain_without_prompting_or_executing(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True, no_color=True)
         errors = Console(file=io.StringIO())
         result = ScanResult(
@@ -47,19 +47,19 @@ class DNSPlanningTests(unittest.TestCase):
             certificate_domains=("example.test",), scanned_address="192.0.2.1",
         )
         with (
-            patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-            patch.object(console, "input", side_effect=["y", "n", ""]),
+            patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
             patch("scanpilot.cli._direct_axfr") as axfr,
             patch("scanpilot.cli._command_check") as fierce,
         ):
             jobs = _plan_dns_jobs([result], console, errors)
         self.assertEqual([(job.kind, job.domain, job.server) for job in jobs], [
-            ("axfr", "example.test", "192.0.2.1")
+            ("axfr", "example.test", "192.0.2.1"),
+            ("fierce", "example.test", "192.0.2.1"),
         ])
         axfr.assert_not_called()
         fierce.assert_not_called()
 
-    def test_noninteractive_dns_jobs_are_skipped(self) -> None:
+    def test_dns_requires_domain_and_supports_explicit_override(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True, no_color=True)
         output = io.StringIO()
         result = ScanResult(
@@ -68,7 +68,9 @@ class DNSPlanningTests(unittest.TestCase):
         )
         with patch("scanpilot.cli.sys.stdin.isatty", return_value=False):
             self.assertEqual(_plan_dns_jobs([result], console, Console(file=output)), [])
-        self.assertEqual(output.getvalue().count("skipped (non-interactive)"), 2)
+            jobs = _plan_dns_jobs([result], console, Console(file=output), "example.test")
+        self.assertIn("No DNS domain available", output.getvalue())
+        self.assertEqual([job.kind for job in jobs], ["axfr", "fierce"])
 
     def test_fierce_remains_available_when_scan_has_no_ip(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True, no_color=True)
@@ -79,14 +81,13 @@ class DNSPlanningTests(unittest.TestCase):
                 services=(DetectedService(53, "tcp", "domain"),),
             )
             with (
-                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=["y", "example.test"]),
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
                 patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.1", 0))]) as lookup,
                 patch("scanpilot.cli._command_check", return_value=ServiceCheck(
                     "DNS", "Fierce enumeration", "success", "Zone: failure"
                 )) as command,
             ):
-                jobs = _plan_dns_jobs([result], console, errors)
+                jobs = _plan_dns_jobs([result], console, errors, "example.test")
                 self.assertEqual([job.kind for job in jobs], ["fierce"])
                 lookup.assert_not_called()
                 self.assertEqual(_execute_dns_job(jobs[0], 30, console, errors), ((), 0))
@@ -94,7 +95,94 @@ class DNSPlanningTests(unittest.TestCase):
 
 
 class CheckStageTests(unittest.TestCase):
-    def test_running_ffuf_does_not_block_new_service_followup_approvals(self) -> None:
+    def test_explicit_ftp_retry_reaches_planner(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            result = ScanResult("host", Path(temp), (), (), ())
+            with patch("scanpilot.cli.plan_service_checks", return_value=()) as plan:
+                _run_check_stages(
+                    [result], 15, 1, Path(temp), Console(file=io.StringIO()), Console(file=io.StringIO()),
+                    ftp_retry_anonymous=True,
+                )
+            plan.assert_called_once_with(result, retry_ftp_anonymous=True)
+
+    def test_ftp_followups_do_not_wait_for_unrelated_dns(self) -> None:
+        started = threading.Event()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            result = ScanResult(
+                "192.0.2.10", Path(temp), (21, 53), (), (), (),
+                (DetectedService(21, "tcp", "ftp"), DetectedService(53, "tcp", "domain")),
+            )
+
+            def execute(item, timeout):
+                if item.kind == "ftp-login":
+                    return ServiceCheck(item.label, item.action, "success", "accepted", username="ftp")
+                if item.kind == "ftp-listing":
+                    return ServiceCheck(item.label, item.action, "success", "Empty directory.")
+                return ServiceCheck(item.label, item.action, "skipped", "test skipped")
+
+            def dns(*args):
+                if not started.wait(5):
+                    raise AssertionError("FTP follow-up waited for DNS")
+                return (), 0
+
+            def download(*args):
+                started.set()
+                return ServiceCheck("FTP download 21/tcp", "Downloading files", "success", "downloaded")
+
+            with (
+                patch("scanpilot.cli.execute_service_check", side_effect=execute),
+                patch("scanpilot.cli._execute_dns_job", side_effect=dns),
+                patch("scanpilot.cli._ftp_download", side_effect=download),
+            ):
+                failures = _run_check_stages(
+                    [result], 15, 3, Path(temp), Console(file=io.StringIO()), Console(file=io.StringIO()),
+                    dns_domain="example.test",
+                )
+        self.assertTrue(started.is_set())
+        self.assertEqual(failures, (0, 0, 0, 0))
+
+    def test_nfs_mounts_use_noninteractive_sudo_or_report_failure(self) -> None:
+        for root, sudo_exit in ((True, None), (False, 0), (False, 1)):
+            with self.subTest(root=root, sudo_exit=sudo_exit), tempfile.TemporaryDirectory(
+                dir=Path(__file__).parent
+            ) as temp:
+                console = Console(file=io.StringIO(), force_terminal=True)
+                error = io.StringIO()
+                result = ScanResult(
+                    "host", Path(temp), (2049,), (), (), (),
+                    (DetectedService(2049, "tcp", "nfs"),),
+                )
+                exports = ServiceCheck("NFS", "Listing exports", "success", "Export list for host:\n/share *")
+                mounted = ServiceCheck("NFS mount", "Inspecting /share", "success", "empty")
+                inspector = MagicMock(return_value=mounted)
+                with (
+                    patch("scanpilot.cli.sys.platform", "linux"),
+                    patch("scanpilot.cli.os.geteuid", return_value=0 if root else 1000, create=True),
+                    patch("scanpilot.cli.shutil.which", return_value="sudo"),
+                    patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
+                    patch("scanpilot.cli.execute_service_check", return_value=exports),
+                    patch("scanpilot.cli._nfs_inspector", return_value=inspector) as factory,
+                    patch("scanpilot.cli.subprocess.run", return_value=subprocess.CompletedProcess(
+                        [], sudo_exit or 0,
+                    )) as run,
+                ):
+                    failures = _run_check_stages([result], 15, 2, Path(temp), console, Console(file=error))
+                if root:
+                    run.assert_not_called()
+                else:
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0], ["sudo", "-n", "-v"])
+                    self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+                if sudo_exit == 1:
+                    factory.assert_not_called()
+                    self.assertGreater(failures[0], 0)
+                    self.assertIn("non-interactive sudo", error.getvalue())
+                else:
+                    self.assertTrue(factory.call_args.kwargs["preapproved"])
+                    inspector.assert_called_once_with("host", "/share", 15)
+                    self.assertEqual(failures, (0, 0, 0, 0))
+
+    def test_running_ffuf_does_not_block_new_service_followups(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
         ffuf_started = threading.Event()
         nfs_started = threading.Event()
@@ -123,8 +211,7 @@ class CheckStageTests(unittest.TestCase):
                 (DetectedService(111, "tcp", "rpcbind"),),
             )
             with (
-                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=["y", "y", "", "y"]),
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
                 patch("scanpilot.cli.execute_service_check", side_effect=check),
                 patch("scanpilot.cli._run_ffuf", side_effect=ffuf),
                 patch("scanpilot.cli._ffuf_results", return_value=[]),
@@ -135,13 +222,9 @@ class CheckStageTests(unittest.TestCase):
                     (0, 0, 0, 0),
                 )
 
-    def test_ffuf_starts_after_rejected_ftp_login_without_download_prompt(self) -> None:
+    def test_rejected_ftp_login_does_not_prevent_ffuf_or_start_download(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
-        prompts, events = [], []
-
-        def answer(prompt):
-            prompts.append(str(prompt))
-            return ("y", "y", "")[len(prompts) - 1]
+        events = []
 
         def check(item, timeout):
             events.append("login")
@@ -160,8 +243,7 @@ class CheckStageTests(unittest.TestCase):
                 (DetectedService(21, "tcp", "ftp"),),
             )
             with (
-                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=answer),
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
                 patch("scanpilot.cli.execute_service_check", side_effect=check),
                 patch("scanpilot.cli._run_ffuf", side_effect=ffuf),
                 patch("scanpilot.cli._ftp_download") as download,
@@ -173,10 +255,9 @@ class CheckStageTests(unittest.TestCase):
                     (0, 0, 0, 0),
                 )
             download.assert_not_called()
-        self.assertEqual(events, ["login", "ffuf"])
-        self.assertEqual(len(prompts), 3)
+        self.assertCountEqual(events, ["login", "ffuf"])
 
-    def test_evidence_precedes_check_permissions_heading(self) -> None:
+    def test_evidence_precedes_automatic_check_results(self) -> None:
         output = io.StringIO()
         console = Console(file=output, force_terminal=True, no_color=True, width=200)
         def scan(*, target, directory, **kwargs):
@@ -188,26 +269,23 @@ class CheckStageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
             with (
                 patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
-                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", return_value="n"),
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=scan),
+                patch("scanpilot.cli.execute_service_check", return_value=ServiceCheck(
+                    "FTP 21/tcp", "Checking anonymous login", "negative", "Login rejected"
+                )),
             ):
                 self.assertEqual(main(["192.0.2.10", "--check", "--output-dir", temp]), 0)
         text = output.getvalue()
-        self.assertLess(text.index("[*] Evidence:"), text.index("[Check Permissions]"))
+        self.assertLess(text.index("[*] Evidence:"), text.index("[192.0.2.10 | Additional Service Checks]"))
         self.assertNotIn("[192.0.2.10]", text)
 
-    def test_rpc_nfs_and_mount_are_separately_approved_after_their_dependencies(self) -> None:
+    def test_rpc_nfs_and_mount_run_after_their_dependencies(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
         errors = Console(file=io.StringIO(), width=200)
         events = []
         owner = threading.get_ident()
-
-        def approve(prompt, *_):
-            self.assertEqual(threading.get_ident(), owner)
-            events.append(("approve", prompt))
-            return True
 
         def execute(item, timeout):
             events.append(("run", item.kind))
@@ -229,17 +307,17 @@ class CheckStageTests(unittest.TestCase):
                 services=(DetectedService(111, "tcp", "rpcbind"),),
             )
             with (
-                patch("scanpilot.cli._approve", side_effect=approve),
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
                 patch("scanpilot.cli.execute_service_check", side_effect=execute),
                 patch("scanpilot.cli._nfs_inspector", return_value=inspect),
             ):
                 self.assertEqual(_run_check_stages([result], 30, 2, Path(temp), console, errors), (0, 0, 0, 0))
-        self.assertEqual([kind for kind, _ in events], ["approve", "run"] * 3)
+        self.assertEqual([kind for kind, _ in events], ["run"] * 3)
         self.assertEqual([value for kind, value in events if kind == "run"], [
             "rpc-list", "nfs-exports", "nfs-mount",
         ])
 
-    def test_noninteractive_service_checks_do_not_run(self) -> None:
+    def test_noninteractive_service_checks_run_without_prompting(self) -> None:
         output = io.StringIO()
         console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
@@ -249,36 +327,41 @@ class CheckStageTests(unittest.TestCase):
             )
             with (
                 patch("scanpilot.cli.sys.stdin.isatty", return_value=False),
-                patch("scanpilot.cli.execute_service_check") as execute,
-            ):
-                self.assertEqual(
-                    _run_check_stages([result], 30, 2, Path(temp), console, Console(file=output)),
-                    (0, 0, 0, 0),
-                )
-            execute.assert_not_called()
-            self.assertIn("skipped", output.getvalue())
-
-    def test_eof_during_approvals_preserves_approved_check_evidence(self) -> None:
-        console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
-        errors = io.StringIO()
-        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
-            result = ScanResult(
-                "host", Path(temp), (21, 2121), (), (),
-                services=(DetectedService(21, "tcp", "ftp"), DetectedService(2121, "tcp", "ftp")),
-            )
-            with (
-                patch("scanpilot.cli._approve", side_effect=[True, ScanError("Input ended")]),
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
                 patch("scanpilot.cli.execute_service_check", return_value=ServiceCheck(
                     "FTP 21/tcp", "Checking anonymous login", "negative", "Login rejected"
                 )) as execute,
             ):
                 self.assertEqual(
-                    _run_check_stages([result], 30, 2, Path(temp), console, Console(file=errors)),
-                    (1, 0, 0, 0),
+                    _run_check_stages([result], 30, 2, Path(temp), console, Console(file=output)),
+                    (0, 0, 0, 0),
                 )
             execute.assert_called_once()
+
+    def test_ftp_retry_option_reaches_service_planner(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
+        errors = io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            result = ScanResult(
+                "host", Path(temp), (21, 2121), (), (),
+                services=(DetectedService(21, "tcp", "ftp"),),
+            )
+            with (
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
+                patch("scanpilot.cli.execute_service_check", return_value=ServiceCheck(
+                    "FTP 21/tcp", "Checking anonymous login", "negative", "Login rejected"
+                )) as execute,
+            ):
+                self.assertEqual(
+                    _run_check_stages(
+                        [result], 30, 2, Path(temp), console, Console(file=errors),
+                        ftp_retry_anonymous=True,
+                    ),
+                    (0, 0, 0, 0),
+                )
+            execute.assert_called_once()
+            self.assertTrue(execute.call_args.args[0].retry_ftp_anonymous)
             self.assertIn("Login rejected", (Path(temp) / "service-checks.txt").read_text())
-            self.assertIn("remaining approvals skipped", errors.getvalue())
 
 
 def _saved_xml(target: str, protocol: str, count: int, ports: str, services: str = "") -> str:
@@ -341,10 +424,12 @@ class SavedScanTests(unittest.TestCase):
             path.write_text(xml, encoding="utf-8")
             self.assertEqual(load_saved_scan("192.0.2.10", directory, False, 100).scanned_address, "10.129.1.107")
 
-    def test_reused_scan_suggests_certificate_name_for_fierce(self) -> None:
+    def test_reused_scan_uses_certificate_name_for_fierce_without_prompt(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True, width=160)
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
             base = Path(temp_dir)
+            wordlist = base / "words"
+            wordlist.write_text("test\n")
             source = _saved_scan(base, "run_20261205-120000")
             for name in ("tcp-ports.xml", "tcp-services.xml"):
                 path = source / name
@@ -361,23 +446,24 @@ class SavedScanTests(unittest.TestCase):
                 path.write_text(xml, encoding="utf-8")
             with (
                 patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
-                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=["", "n", "y", "", "n", "n", "n"]) as prompt,
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")) as prompt,
                 patch("scanpilot.cli.scan_target") as scan,
-                patch("scanpilot.cli.run_service_checks", return_value=()),
+                patch("scanpilot.cli.execute_service_check", side_effect=lambda item, timeout: ServiceCheck(
+                    item.label, item.action, "skipped", "test skipped",
+                )),
                 patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.10", 0))]),
                 patch("scanpilot.cli._direct_axfr", return_value=((), 0)),
                 patch("scanpilot.cli._command_check", return_value=ServiceCheck(
                     "DNS", "Fierce enumeration", "success", "Zone: success",
                 )) as fierce,
-                patch("scanpilot.cli._prompt_ffuf", return_value=0),
-                patch("scanpilot.cli._prompt_ftp_downloads", return_value=0),
+                patch("scanpilot.cli._run_ffuf", return_value=base / "results.json"),
+                patch("scanpilot.cli._ffuf_results", return_value=[]),
+                patch("scanpilot.cli._ffuf_request_errors", return_value=0),
             ):
-                code = main(["192.0.2.10", "--check", "--output-dir", str(base)])
+                code = main(["192.0.2.10", "--check", "--output-dir", str(base), "--wordlist", str(wordlist)])
             self.assertEqual(code, 0)
             scan.assert_not_called()
-            self.assertEqual(prompt.call_count, 7)
-            self.assertIn("[friendzone.red]", str(prompt.call_args_list[3].args[0]))
+            prompt.assert_not_called()
             self.assertEqual(fierce.call_args.args[3][1], "friendzone.red")
 
     def test_rejects_missing_incomplete_and_wrong_target_xml(self) -> None:
@@ -411,8 +497,8 @@ class SavedScanTests(unittest.TestCase):
             (newest / "service-checks.txt").write_text("original evidence", encoding="utf-8")
             with (
                 patch("scanpilot.cli.Console", side_effect=[console, Console(file=error)]),
-                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", return_value="") as prompt,
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=False),
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")) as prompt,
                 patch("scanpilot.cli.shutil.which", return_value=None) as which,
                 patch("scanpilot.cli.scan_target") as scan,
                 patch("scanpilot.cli._run_check_stages", return_value=(0, 0, 0, 0)) as checks,
@@ -421,7 +507,7 @@ class SavedScanTests(unittest.TestCase):
             self.assertEqual(code, 0)
             which.assert_not_called()
             scan.assert_not_called()
-            prompt.assert_called_once()
+            prompt.assert_not_called()
             result = checks.call_args.args[0][0]
             self.assertEqual(result.udp_open, (53,))
             self.assertEqual(result.web_services, (WebService(80, "http"),))
@@ -431,7 +517,7 @@ class SavedScanTests(unittest.TestCase):
             self.assertIn("may be stale", output.getvalue())
             self.assertIn("Cannot reuse", error.getvalue())
 
-    def test_declining_or_noninteractive_runs_fresh_scan(self) -> None:
+    def test_fresh_option_runs_new_scan_without_prompting(self) -> None:
         for interactive in (True, False):
             with self.subTest(interactive=interactive), tempfile.TemporaryDirectory(
                 dir=Path(__file__).parent
@@ -447,16 +533,16 @@ class SavedScanTests(unittest.TestCase):
                 with (
                     patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
                     patch("scanpilot.cli.sys.stdin.isatty", return_value=interactive),
-                    patch.object(console, "input", return_value="n") as prompt,
+                    patch.object(console, "input", side_effect=AssertionError("unexpected prompt")) as prompt,
                     patch("scanpilot.cli.shutil.which", return_value="nmap"),
                     patch("scanpilot.cli.scan_target", side_effect=fake_scan) as scan,
                     patch("scanpilot.cli.run_service_checks", return_value=()),
                     patch("scanpilot.cli._prompt_ffuf", return_value=0),
                     patch("scanpilot.cli._prompt_ftp_downloads", return_value=0),
                 ):
-                    code = main(["192.0.2.10", "--check", "--output-dir", str(base)])
+                    code = main(["192.0.2.10", "--check", "--fresh", "--output-dir", str(base)])
                 self.assertEqual(code, 0)
-                self.assertEqual(prompt.call_count, int(interactive))
+                prompt.assert_not_called()
                 scan.assert_called_once()
 
     def test_multi_target_run_can_reuse_one_and_scan_another(self) -> None:
@@ -569,44 +655,33 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertEqual(found, (("hr.friendzone.red", "127.0.0.1"),))
         self.assertEqual(len(rejected), 3)
 
-    def test_subdomain_hosts_confirmation_preserves_existing_entries(self) -> None:
-        for mode in ("approved", "declined", "existing", "conflict", "resolution-mismatch"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+    def test_subdomains_require_matching_resolution_without_hosts_changes(self) -> None:
+        for resolved in ("10.129.1.107", "127.0.0.1"):
+            with self.subTest(resolved=resolved), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
                 root = Path(temp_dir)
                 hosts = root / "hosts"
-                initial = "127.0.0.1 localhost"
-                if mode == "existing":
-                    initial += "\n10.129.1.107 HR.FRIENDZONE.RED"
-                if mode == "conflict":
-                    initial += "\n127.0.0.1 hr.friendzone.red"
+                initial = "127.0.0.1 localhost\n"
                 hosts.write_text(initial, encoding="utf-8")
                 output, error = io.StringIO(), io.StringIO()
                 console = Console(file=output, force_terminal=True, no_color=True, width=200)
                 result = ScanResult("friendzone", root, (80,), (), (), (WebService(80, "http"),))
                 pending = []
-                resolved = "127.0.0.1" if mode == "resolution-mismatch" else "10.129.1.107"
                 with (
                     patch("scanpilot.cli._HOSTS_PATH", hosts),
-                    patch("scanpilot.cli.sys.platform", "linux"),
-                    patch.object(console, "input", return_value="n" if mode == "declined" else "y") as prompt,
-                    patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 1, 6, "", (resolved, 0))]) as lookup,
+                    patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
+                    patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 1, 6, "", (resolved, 0))]),
                 ):
                     failures = _prepare_subdomains(
                         result, "10.129.1.107", (("hr.friendzone.red", "127.0.0.1"),),
                         pending, console, Console(file=error),
                     )
-                self.assertEqual(failures, int(mode in {"conflict", "resolution-mismatch"}))
-                self.assertEqual(prompt.call_count, int(mode != "conflict"))
-                if mode in {"approved", "resolution-mismatch"}:
-                    self.assertEqual(hosts.read_text(), initial + "\n10.129.1.107\thr.friendzone.red\n")
-                else:
-                    self.assertEqual(hosts.read_text(), initial)
-                self.assertEqual(len(pending), int(mode in {"approved", "existing"}))
-                self.assertEqual(lookup.call_count, int(mode in {"approved", "existing", "resolution-mismatch"}))
+                self.assertEqual(failures, 0)
+                self.assertEqual(hosts.read_text(), initial)
+                self.assertEqual(len(pending), int(resolved == "10.129.1.107"))
                 if pending:
                     self.assertEqual(pending[0].target, "hr.friendzone.red")
                     self.assertEqual(pending[0].directory, root / "subdomains" / "hr.friendzone.red")
-                if mode in {"conflict", "resolution-mismatch"}:
+                if resolved != "10.129.1.107":
                     self.assertIn("web enumeration skipped", " ".join(error.getvalue().split()))
 
     def test_hosts_file_change_during_confirmation_is_not_overwritten(self) -> None:
@@ -638,7 +713,7 @@ class ConsoleOutputTests(unittest.TestCase):
                 self.assertEqual(sudo.call_args.args[0][:4], ["sudo", "--", "tee", "-a"])
                 self.assertEqual(sudo.call_args.kwargs["input"], "10.129.1.107\thr.friendzone.red\n")
 
-    def test_fierce_discovery_hosts_and_ffuf_integration(self) -> None:
+    def test_fierce_discovery_runs_ffuf_without_changing_hosts(self) -> None:
         output, error = io.StringIO(), io.StringIO()
         console = Console(file=output, force_terminal=True, no_color=True, width=200)
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
@@ -662,11 +737,12 @@ class ConsoleOutputTests(unittest.TestCase):
                 patch("scanpilot.cli.Console", side_effect=[console, Console(file=error)]),
                 patch("scanpilot.cli._HOSTS_PATH", hosts),
                 patch("scanpilot.cli.sys.platform", "linux"),
-                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=["n", "y", "", "n", "n", "y", "y", ""]),
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
-                patch("scanpilot.cli.run_service_checks", return_value=()),
+                patch("scanpilot.cli.execute_service_check", side_effect=lambda item, timeout: ServiceCheck(
+                    item.label, item.action, "skipped", "test skipped",
+                )),
                 patch("scanpilot.cli.socket.getaddrinfo", side_effect=lookup),
                 patch("scanpilot.cli._direct_axfr", return_value=((), 0)),
                 patch("scanpilot.cli._command_check", return_value=ServiceCheck(
@@ -679,15 +755,16 @@ class ConsoleOutputTests(unittest.TestCase):
             ):
                 code = main(["friendzone", "--check", "--output-dir", str(root), "--wordlist", str(wordlist)])
             self.assertEqual(code, 0)
-            self.assertIn("10.129.1.107\thr.friendzone.red", hosts.read_text())
-            self.assertIn("127.0.0.1; scanned target address: 10.129.1.107", output.getvalue())
-            ffuf.assert_called_once()
-            scanned = ffuf.call_args.args[0]
+            self.assertEqual(hosts.read_text(), "127.0.0.1 localhost\n")
+            self.assertEqual({call.args[0].target for call in ffuf.call_args_list}, {
+                "friendzone", "hr.friendzone.red",
+            })
+            scanned = next(call.args[0] for call in ffuf.call_args_list if call.args[0].target.startswith("hr."))
             self.assertEqual(scanned.target, "hr.friendzone.red")
             self.assertEqual(scanned.directory.name, "hr.friendzone.red")
-            self.assertEqual(ffuf.call_args.args[1], WebService(80, "http"))
+            self.assertTrue(all(call.args[1] == WebService(80, "http") for call in ffuf.call_args_list))
 
-    def test_direct_axfr_and_fierce_merge_before_hosts_and_ffuf_prompts(self) -> None:
+    def test_direct_axfr_and_fierce_merge_before_automatic_subdomain_ffuf(self) -> None:
         output, error = io.StringIO(), io.StringIO()
         console = Console(file=output, force_terminal=True, no_color=True, width=200)
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
@@ -714,13 +791,12 @@ class ConsoleOutputTests(unittest.TestCase):
                 patch("scanpilot.cli.Console", side_effect=[console, Console(file=error)]),
                 patch("scanpilot.cli._HOSTS_PATH", hosts),
                 patch("scanpilot.cli.sys.platform", "linux"),
-                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=[
-                    "y", "y", "", "n", "n", "y", "y", "y", "y", "", "n", "y", "",
-                ]) as prompt,
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
-                patch("scanpilot.cli.run_service_checks", return_value=()),
+                patch("scanpilot.cli.execute_service_check", side_effect=lambda item, timeout: ServiceCheck(
+                    item.label, item.action, "skipped", "test skipped",
+                )),
                 patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.129.1.107", 0))]),
                 patch("scanpilot.cli._command_check", side_effect=check) as command,
                 patch("scanpilot.cli._run_ffuf", return_value=root / "results.json") as ffuf,
@@ -730,12 +806,10 @@ class ConsoleOutputTests(unittest.TestCase):
                 code = main(["friendzone", "--check", "--output-dir", str(root), "--wordlist", str(wordlist)])
             self.assertEqual(code, 0)
             self.assertEqual([call.args[2] for call in command.call_args_list], ["dig", "fierce"])
-            self.assertEqual(prompt.call_count, 13)
-            for name in ("administrator1", "hr", "uploads"):
-                self.assertIn(f"10.129.1.107\t{name}.friendzone.red", hosts.read_text())
+            self.assertEqual(hosts.read_text(), "127.0.0.1 localhost\n")
             self.assertEqual(
                 {call.args[0].target for call in ffuf.call_args_list},
-                {"administrator1.friendzone.red", "uploads.friendzone.red"},
+                {"friendzone", "administrator1.friendzone.red", "hr.friendzone.red", "uploads.friendzone.red"},
             )
             self.assertIn("Direct zone transfer succeeded; 3 subdomain(s) found", output.getvalue())
 
@@ -1207,8 +1281,8 @@ class ConsoleOutputTests(unittest.TestCase):
                 patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
-                patch("scanpilot.cli.run_service_checks", return_value=(
-                    ServiceCheck("FTP 21/tcp", "Login", "negative", "Rejected"),
+                patch("scanpilot.cli.execute_service_check", return_value=ServiceCheck(
+                    "FTP 21/tcp", "Checking FTP login", "negative", "Rejected",
                 )),
             ):
                 code = main(["192.0.2.10", "--check", "--output-dir", temp_dir])
@@ -1218,7 +1292,7 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertIn("[192.0.2.10 | Additional Service Checks]\n\n", text)
         self.assertIn("\n\n[*] 192.0.2.10: TCP service detection", text)
 
-    def test_service_checks_and_follow_up_prompts_are_skipped_by_default(self) -> None:
+    def test_service_checks_and_followups_are_skipped_by_default(self) -> None:
         stdout = io.StringIO()
 
         def fake_scan(*, target, directory, **kwargs):
@@ -1229,17 +1303,13 @@ class ConsoleOutputTests(unittest.TestCase):
             with (
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
-                patch("scanpilot.cli.run_service_checks") as checks,
-                patch("scanpilot.cli._prompt_ffuf") as ffuf,
-                patch("scanpilot.cli._prompt_ftp_downloads") as ftp,
+                patch("scanpilot.cli._run_check_stages") as checks,
                 contextlib.redirect_stdout(stdout),
             ):
                 code = main(["192.0.2.10", "--output-dir", temp_dir])
 
         self.assertEqual(code, 0)
         checks.assert_not_called()
-        ffuf.assert_not_called()
-        ftp.assert_not_called()
         self.assertNotIn("Additional Service Checks", stdout.getvalue())
 
     def test_ftp_downloads_require_interactive_confirmation_and_save_result(self) -> None:
@@ -1264,43 +1334,29 @@ class ConsoleOutputTests(unittest.TestCase):
                     download.assert_called_once_with(result.target, 21, "ftp", result.directory, 15)
                     self.assertIn("partial files retained", (result.directory / "service-checks.txt").read_text())
 
-    def test_service_ffuf_and_ftp_followups_share_approval_first_stages(self) -> None:
+    def test_service_ffuf_and_ftp_followups_run_automatically(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
         errors = Console(file=io.StringIO(), width=200)
-        owner = threading.get_ident()
-        prompts = []
-        followups = threading.Barrier(3, timeout=5)
-        login_completed = threading.Event()
+        initial = threading.Barrier(2, timeout=5)
+        followups = threading.Barrier(2, timeout=5)
         login = ServiceCheck(
-            "FTP 21/tcp", "Checking anonymous login", "success", "accepted", username="anonymous",
+            "FTP 21/tcp", "Checking FTP login", "success", "accepted", username="anonymous",
         )
         listing = ServiceCheck("FTP listing 21/tcp", "Listing top-level entries", "success", "file.txt")
         download = ServiceCheck("FTP download 21/tcp", "Downloading files", "success", "downloaded")
-        answers = iter(("y", "y", "", "y", "y"))
-
-        def answer(prompt):
-            self.assertEqual(threading.get_ident(), owner)
-            prompts.append(str(prompt))
-            return next(answers)
-
         def check(item, timeout):
             if item.kind == "ftp-login":
-                self.assertEqual(len(prompts), 3)
-                login_completed.set()
+                initial.wait()
                 return login
             self.assertEqual(item.kind, "ftp-listing")
-            self.assertEqual(len(prompts), 5)
             followups.wait()
             return listing
 
         def ffuf(*_):
-            self.assertTrue(login_completed.is_set())
-            self.assertEqual(len(prompts), 5)
-            followups.wait()
+            initial.wait()
             return root / "ffuf-http-80.json"
 
         def ftp(*_):
-            self.assertEqual(len(prompts), 5)
             followups.wait()
             return download
 
@@ -1317,15 +1373,14 @@ class ConsoleOutputTests(unittest.TestCase):
                 ),),
             )
             with (
-                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=answer),
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")),
                 patch("scanpilot.cli.execute_service_check", side_effect=check),
                 patch("scanpilot.cli._run_ffuf", side_effect=ffuf),
                 patch("scanpilot.cli._ftp_download", side_effect=ftp),
                 patch("scanpilot.cli._ffuf_results", return_value=[]),
                 patch("scanpilot.cli._ffuf_request_errors", return_value=0),
             ):
-                self.assertEqual(_run_check_stages([result], 30, 3, wordlist, console, errors), (0, 0, 0, 0))
+                self.assertEqual(_run_check_stages([result], 30, 2, wordlist, console, errors), (0, 0, 0, 0))
             evidence = (root / "service-checks.txt").read_text()
             self.assertIn("file.txt", evidence)
             self.assertIn("downloaded", evidence)
@@ -1424,8 +1479,8 @@ class ConsoleOutputTests(unittest.TestCase):
     def test_help_explains_scan_controls(self) -> None:
         help_text = " ".join(_build_parser().format_help().split())
         for expected in (
-            "concurrent target scans or approved checks", "higher values increase load",
-            "Run applicable service checks after service detection",
+            "concurrent target scans or checks", "higher values increase load",
+            "Run service checks and follow-ups automatically",
             "per Nmap command, not per target", "host discovery is capped at 30 seconds",
             "service checks at 15", "2 is slower, 3 is normal",
             "4 is faster and more aggressive", "timestamped run folder containing scan evidence",

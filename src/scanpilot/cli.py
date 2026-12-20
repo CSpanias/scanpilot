@@ -47,7 +47,7 @@ from .scanner import (
     target_directory_name,
 )
 from .reporting import summarize_service
-from .followups import FollowupFailures, FollowupPlan, FollowupScheduler, collect_followups
+from .followups import FollowupScheduler, collect_followups
 from .service_checks import (
     ServiceCheck, ServiceCheckPlanItem, _command_check, _ftp_download, _nfs_exports,
     _nfs_mount_check, _rpc_rows, execute_service_check, plan_service_check_followups,
@@ -66,6 +66,19 @@ def _positive_int(value: str) -> int:
     if parsed < 1:
         raise argparse.ArgumentTypeError("must be a positive integer")
     return parsed
+
+
+def _dns_domain(value: str) -> str:
+    try:
+        domain = validate_target(value)
+        try:
+            ipaddress.ip_address(domain)
+        except ValueError:
+            if "." in domain:
+                return domain
+        raise ValueError("expected a fully qualified domain name")
+    except (TargetError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -96,7 +109,19 @@ def _build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--udp", action="store_true", help="Also scan selected UDP ports")
     scan.add_argument(
         "--check", action="store_true",
-        help="Run applicable service checks after service detection; offer to reuse a previous scan interactively",
+        help="Run service checks and follow-ups automatically, reusing a complete previous scan when available",
+    )
+    scan.add_argument(
+        "--fresh", action="store_true",
+        help="Run fresh Nmap scans instead of reusing saved results with --check",
+    )
+    scan.add_argument(
+        "--ftp-retry-anonymous", action="store_true",
+        help="With --check, retry anonymous FTP when Nmap did not confirm it",
+    )
+    scan.add_argument(
+        "--dns-domain", type=_dns_domain,
+        help="DNS domain for automatic AXFR and Fierce enumeration with --check",
     )
     scan.add_argument(
         "--udp-top-ports",
@@ -107,7 +132,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     scan.add_argument(
         "--jobs", type=_positive_int, choices=range(1, 5), default=1,
-        help="Maximum concurrent target scans or approved checks; higher values increase load (default: 1)",
+        help="Maximum concurrent target scans or checks; higher values increase load (default: 1)",
     )
     scan.add_argument(
         "--timeout", type=_positive_int, default=1200, metavar="SECONDS",
@@ -130,7 +155,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--wordlist",
         type=Path,
         default=Path("/usr/share/seclists/Discovery/Web-Content/DirBuster-2007_directory-list-2.3-medium.txt"),
-        help="Wordlist for optional ffuf scans (default: SecLists DirBuster medium)",
+        help="Wordlist for ffuf scans with --check (default: SecLists DirBuster medium)",
     )
     return parser
 
@@ -186,7 +211,7 @@ def _new_run_directory(base: Path, label: str) -> Path:
 def _choose_saved_scans(
     targets: list[str], args: argparse.Namespace, console: Console, errors: Console
 ) -> dict[str, ScanResult]:
-    if not args.check or not sys.stdin.isatty() or not console.is_terminal:
+    if not args.check or args.fresh:
         return {}
     if not args.output_dir.exists():
         return {}
@@ -212,19 +237,10 @@ def _choose_saved_scans(
                 errors.print(Text.assemble(("[!]", "yellow"), f" Cannot reuse {directory}: {exc}"))
                 continue
             console.print(Text(
-                f"Saved scan for {target}: {directory} "
+                f"Reusing saved scan for {target}: {directory} "
                 "(results may be stale; checks make new connections)."
             ))
-            while True:
-                try:
-                    answer = console.input(Text("Use these results for checks? [Y/n]: ")).strip().lower()
-                except EOFError as exc:
-                    raise ScanError("Input ended while choosing whether to reuse scan results") from exc
-                if answer in {"", "y", "yes", "n", "no"}:
-                    break
-                console.print(Text("Please enter y or n.", style="yellow"))
-            if answer in {"", "y", "yes"}:
-                selected[target] = saved
+            selected[target] = saved
             break
     return selected
 
@@ -757,6 +773,9 @@ def _print_checks(
                 else:
                     duplicates_hidden = True
                 if listing is not None and listing.status == "success":
+                    if listing.nmap_evidence and script is not None:
+                        duplicates_hidden = True
+                        continue
                     lines = [] if listing.details == "Empty directory." else listing.details.splitlines()
                     console.print(Text.assemble(
                         ("●", "red"), f" {port}/tcp      ftp          Top-level listing:"
@@ -1009,57 +1028,15 @@ def _prepare_subdomains(
 ) -> int:
     if not subdomains:
         return 0
-    if sys.platform != "linux":
-        errors.print(Text.assemble(
-            ("[!]", "yellow"), " Adding discovered subdomains to /etc/hosts is supported on Linux only."
-        ))
-        return 0
-    failures = 0
     for hostname, reported in subdomains:
         try:
             address = str(ipaddress.ip_address(server))
-            if "%" in address:
-                raise ScanError(f"Scoped IPv6 address cannot be added to {_HOSTS_PATH}: {address}")
-            content = _hosts_content()
-            existing = _host_addresses(content, hostname)
-            if existing and existing != {address}:
-                raise ScanError(
-                    f"{hostname} already has conflicting {_HOSTS_PATH} entries: {', '.join(sorted(existing))}"
-                )
-            console.print(Text(
-                f"DNS found {hostname} at {reported}; scanned target address: {address}."
-            ))
-            action = (
-                f"Use existing {hostname} -> {address} entry for web enumeration"
-                if existing else
-                f"Add {hostname} -> {address} permanently to {_HOSTS_PATH} (may require sudo)"
-            )
-            while True:
-                console.print()
-                try:
-                    answer = _prompt_input(console, f"{action}? [y/N]: ").strip().lower()
-                except EOFError as exc:
-                    raise ScanError("Input ended while confirming a hosts entry") from exc
-                if answer in {"", "n", "no", "y", "yes"}:
-                    break
-                console.print(Text("Please enter y or n.", style="yellow"))
-            if answer not in {"y", "yes"}:
-                continue
-            if not existing:
-                _add_hosts_entry(hostname, address, content)
-                console.print(Text.assemble(("[+]", "green"), f" Added {hostname} -> {address} to {_HOSTS_PATH}"))
-            current = _host_addresses(_hosts_content(), hostname)
-            if current != {address}:
-                raise ScanError(f"Cannot verify a unique {hostname} -> {address} entry in {_HOSTS_PATH}")
-            try:
-                resolved = {
-                    str(ipaddress.ip_address(item[4][0]))
-                    for item in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-                }
-            except (OSError, ValueError) as exc:
-                raise ScanError(f"Cannot verify resolution of {hostname}: {exc}") from exc
+            resolved = {
+                str(ipaddress.ip_address(item[4][0]))
+                for item in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+            }
             if resolved != {address}:
-                raise ScanError(f"{hostname} resolves to {', '.join(sorted(resolved)) or 'no address'}, not only {address}")
+                raise ValueError(f"resolves to {', '.join(sorted(resolved)) or 'no address'}, not only {address}")
             if not any(service.port not in {5985, 5986, 47001} for service in result.web_services):
                 console.print(Text.assemble(
                     ("[!]", "yellow"), f" {hostname}: No detected HTTP or HTTPS port eligible for ffuf."
@@ -1067,10 +1044,12 @@ def _prepare_subdomains(
             pending.append(replace(
                 result, target=hostname, directory=result.directory / "subdomains" / hostname,
             ))
-        except (ScanError, ValueError) as exc:
-            errors.print(Text.assemble(("[-]", "red"), f" {exc}; web enumeration skipped."))
-            failures += 1
-    return failures
+        except (OSError, ValueError) as exc:
+            errors.print(Text.assemble(
+                ("[!]", "yellow"),
+                f" {hostname}: {exc}; subdomain web enumeration skipped without changing the hosts file.",
+            ))
+    return 0
 
 
 @dataclass(frozen=True)
@@ -1083,7 +1062,7 @@ class _DNSJob:
 
 
 def _plan_dns_jobs(
-    results: list[ScanResult], console: Console, errors: Console
+    results: list[ScanResult], console: Console, errors: Console, domain_override: str | None = None,
 ) -> list[_DNSJob]:
     jobs = []
     for result in results:
@@ -1103,51 +1082,29 @@ def _plan_dns_jobs(
                     ("[!]", "yellow"), f" {result.target}: Scanned IP unavailable; "
                     "direct AXFR and subdomain web enumeration skipped."
                 ))
-        console.print(Text(
-            f"{result.target}: Direct AXFR uses TCP port 53. Fierce can query other DNS servers "
-            "and perform nearby reverse lookups; use only authorized domains."
-        ))
-        axfr = server is not None and _approve(
-            f"{result.target}: Attempt direct DNS zone transfer", console, errors
+        candidate = domain_override or (
+            result.certificate_domains[0] if result.certificate_domains else result.target
         )
-        fierce = _approve(f"{result.target}: Run Fierce DNS enumeration", console, errors)
-        if not axfr and not fierce:
-            continue
-        suggestion = result.certificate_domains[0] if result.certificate_domains else None
-        if result.certificate_domains:
-            console.print(Text(
-                f"Certificate domain hints: {', '.join(result.certificate_domains)} (not verified DNS zones)."
+        try:
+            domain = _dns_domain(candidate)
+        except argparse.ArgumentTypeError:
+            errors.print(Text.assemble(
+                ("[!]", "yellow"), f" {result.target}: No DNS domain available; "
+                "AXFR and Fierce skipped. Supply --dns-domain to specify one."
             ))
-        while True:
-            try:
-                prompt = (
-                    f"Domain for DNS enumeration on {result.target} [{suggestion}] (Enter to use, - to skip): "
-                    if suggestion else f"Domain for DNS enumeration on {result.target} (Enter to skip): "
-                )
-                domain = _prompt_input(console, prompt).strip()
-            except EOFError as exc:
-                raise ScanError("Input ended while selecting DNS domain") from exc
-            if domain == "-" or (not domain and suggestion is None):
-                console.print(Text(f"Skipped: DNS enumeration for {result.target}", style="dim"))
-                break
-            domain = domain or suggestion or ""
-            try:
-                domain = validate_target(domain)
-                try:
-                    ipaddress.ip_address(domain)
-                except ValueError:
-                    pass
-                else:
-                    raise TargetError("Enter a domain name, not an IP address")
-            except TargetError as exc:
-                errors.print(Text.assemble(("[!]", "yellow"), f" Invalid domain: {exc}"))
-                continue
-            tcp = not any(service.protocol == "udp" for service in dns)
-            if axfr:
-                jobs.append(_DNSJob(result, domain, "axfr", server or result.target, tcp))
-            if fierce:
-                jobs.append(_DNSJob(result, domain, "fierce", server or result.target, tcp))
-            break
+            continue
+        source = (
+            "explicit domain" if domain_override else
+            "unverified certificate hint" if result.certificate_domains else "target hostname"
+        )
+        console.print(Text(
+            f"{result.target}: DNS enumeration for {domain} ({source}); "
+            "Fierce may query other DNS servers and nearby addresses."
+        ))
+        tcp = not any(service.protocol == "udp" for service in dns)
+        if server is not None:
+            jobs.append(_DNSJob(result, domain, "axfr", server, tcp))
+        jobs.append(_DNSJob(result, domain, "fierce", server or result.target, tcp))
     return jobs
 
 
@@ -1513,7 +1470,8 @@ def _nfs_inspector(
             completed = subprocess.run(
                 [sudo, "-n", "--", sys.executable, "-c", script, target, export, str(timeout), str(mountpoint),
                  str(caller[0]), str(caller[1]), json.dumps(caller[2])],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", check=False,
             )
         except OSError as exc:
             message = f"{export}: sudo inspection failed: {exc}"
@@ -1574,7 +1532,9 @@ def _run_ffuf(result: ScanResult, service: WebService, wordlist: Path) -> Path:
     try:
         result.directory.mkdir(parents=True, exist_ok=True)
         with log.open("w", encoding="utf-8") as evidence:
-            completed = subprocess.run(command, stdout=evidence, stderr=subprocess.STDOUT, check=False)
+            completed = subprocess.run(
+                command, stdin=subprocess.DEVNULL, stdout=evidence, stderr=subprocess.STDOUT, check=False,
+            )
     except OSError as exc:
         raise ScanError(f"Unable to run ffuf: {exc}") from exc
     if completed.returncode != 0:
@@ -1719,101 +1679,80 @@ def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, er
 
 def _run_check_stages(
     results: list[ScanResult], timeout: int, jobs: int, wordlist: Path,
-    console: Console, errors: Console,
+    console: Console, errors: Console, *, dns_domain: str | None = None,
+    ftp_retry_anonymous: bool = False,
 ) -> tuple[int, int, int, int]:
-    """Collect each stage's approvals before submitting any work in that stage."""
+    """Run applicable checks and their discovered follow-ups without prompting."""
     by_target = {result.target: result for result in results}
-    items = [item for result in results for item in plan_service_checks(result)]
+    items = [
+        item for result in results
+        for item in plan_service_checks(result, retry_ftp_anonymous=ftp_retry_anonymous)
+    ]
     planned = list(items)
     completed: list[tuple[ServiceCheckPlanItem, ServiceCheck]] = []
-    if sys.stdin.isatty() and console.is_terminal and (
-        any(item.kind != "skipped" for item in items)
-        or any(result.web_services for result in results)
-    ):
-        _print_section(console, "Check Permissions")
-    dns_jobs = _plan_dns_jobs(results, console, errors)
+    dns_jobs = _plan_dns_jobs(results, console, errors, dns_domain)
     web_results = results
     downloads: list[tuple[ScanResult, ServiceCheck]] = []
     offered_downloads: set[tuple[str, str]] = set()
     dns_failures = 0
-    prompt_failures = 0
-    input_ended = False
     batches = []
-    deferred_ffuf: FollowupPlan | None = None
-    initial_stage = True
+    service_futures = {}
+    dns_futures = {}
+    discovered: dict[tuple[str, str], list[tuple[str, str]]] = {}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as executor:
         scheduler = FollowupScheduler(
             executor, console, errors, run_ffuf=_run_ffuf, download_ftp=_ftp_download,
             parse_ffuf=_ffuf_results, ffuf_request_errors=_ffuf_request_errors,
         )
-        while items or dns_jobs or web_results or downloads:
-            approved = []
+        while items or dns_jobs or web_results or downloads or service_futures or dns_futures:
+            runnable = []
             for item in items:
                 if item.kind == "skipped":
                     completed.append((item, execute_service_check(item, min(timeout, 15))))
-                    continue
-                label = f"{item.target}: {item.label} - {item.action}"
-                if item.kind == "nfs-mount":
-                    label += " (retain mount, try read-write, copy restricted files without size limit)"
-                try:
-                    accepted = not input_ended and _approve(label, console, errors)
-                except ScanError as exc:
-                    errors.print(Text.assemble(("[-]", "red"), f" {exc}; remaining approvals skipped."))
-                    prompt_failures += 1
-                    input_ended = True
-                    accepted = False
-                if accepted:
-                    approved.append(item)
                 else:
-                    completed.append((item, ServiceCheck(item.label, item.action, "skipped", "Check declined or unavailable without a terminal.")))
+                    runnable.append(item)
 
-            followup_plan = (
-                FollowupPlan((), (), timeout, FollowupFailures(0, 0)) if input_ended
-                else collect_followups(web_results, downloads, wordlist, timeout, console, errors)
-            )
-            if initial_stage and any(item.kind == "ftp-login" for item in approved):
-                deferred_ffuf = followup_plan
-                followup_plan = FollowupPlan((), (), timeout, FollowupFailures(0, 0))
-            elif deferred_ffuf is not None:
-                followup_plan = FollowupPlan(
-                    deferred_ffuf.ffuf + followup_plan.ffuf,
-                    deferred_ffuf.ftp + followup_plan.ftp,
-                    timeout,
-                    FollowupFailures(
-                        deferred_ffuf.failures.ffuf + followup_plan.failures.ffuf,
-                        deferred_ffuf.failures.ftp + followup_plan.failures.ftp,
-                    ),
-                )
-                deferred_ffuf = None
-            initial_stage = False
-            mounts = [item for item in approved if item.kind == "nfs-mount"]
+            followup_plan = collect_followups(web_results, downloads, wordlist, timeout, console, errors)
+            mounts = [item for item in runnable if item.kind == "nfs-mount"]
             if mounts and sys.platform == "linux" and os.geteuid() != 0:
                 sudo = shutil.which("sudo")
                 if sudo is None:
                     message = "sudo not found; cannot inspect NFS exports"
                 else:
                     try:
-                        authentication = subprocess.run([sudo, "-v"], check=False)
+                        authentication = subprocess.run(
+                            [sudo, "-n", "-v"], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, check=False,
+                        )
                     except OSError as exc:
                         message = f"sudo authentication failed: {exc}"
                     else:
                         message = (
-                            f"sudo authentication failed (exit {authentication.returncode})"
+                            "NFS inspection requires root or non-interactive sudo "
+                            f"(exit {authentication.returncode})"
                             if authentication.returncode else ""
                         )
                 if message:
                     errors.print(Text.assemble(("[-]", "red"), f" {message}"))
                     for item in mounts:
                         completed.append((item, ServiceCheck(item.label, item.action, "error", message, message)))
-                    approved = [item for item in approved if item.kind != "nfs-mount"]
+                    runnable = [item for item in runnable if item.kind != "nfs-mount"]
 
-            service_futures = {}
-            if approved:
+            if runnable:
                 console.print(Text.assemble(
-                    ("[*]", "cyan"), f" Running {len(approved)} approved service check(s)."
+                    ("[*]", "cyan"), f" Running {len(runnable)} service check(s)."
                 ))
-            for item in approved:
+            if mounts and any(item.kind == "nfs-mount" for item in runnable):
+                console.print(Text.assemble(
+                    ("[!]", "yellow"), " NFS inspection can retain read-write mounts and copy files without a size limit."
+                ))
+            for item in runnable:
+                if item.kind == "ftp-login" and item.ftp_evidence is None:
+                    identities = "anonymous, then ftp" if item.retry_ftp_anonymous else "ftp"
+                    console.print(Text.assemble(
+                        ("[*]", "cyan"), f" {item.target}: Trying FTP login as {identities}."
+                    ))
                 if item.kind == "nfs-mount":
                     inspector = _nfs_inspector(
                         console, lambda: None, lambda: None, by_target[item.target].directory,
@@ -1823,22 +1762,27 @@ def _run_check_stages(
                 else:
                     future = executor.submit(execute_service_check, item, min(timeout, 15))
                 service_futures[future] = item
-            dns_futures = {
+            dns_futures.update({
                 executor.submit(_execute_dns_job, job, timeout, console, errors): job for job in dns_jobs
-            }
-            batch = scheduler.submit(followup_plan)
-            batches.append(batch)
-            concurrent.futures.wait([*service_futures, *dns_futures])
-            for future, item in service_futures.items():
-                completed.append((item, future.result()))
-            discovered: dict[tuple[str, str], list[tuple[str, str]]] = {}
-            for future, job in dns_futures.items():
-                subdomains, failures = future.result()
-                dns_failures += failures
-                discovered.setdefault((job.result.target, job.domain), []).extend(subdomains)
+            })
+            if followup_plan.ffuf or followup_plan.ftp or any(followup_plan.failures):
+                batches.append(scheduler.submit(followup_plan))
+            futures = [*service_futures, *dns_futures]
+            if futures:
+                finished, _ = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED)
+                for future in finished:
+                    if future in service_futures:
+                        completed.append((service_futures.pop(future), future.result()))
+                    else:
+                        job = dns_futures.pop(future)
+                        subdomains, failures = future.result()
+                        dns_failures += failures
+                        discovered.setdefault((job.result.target, job.domain), []).extend(subdomains)
 
             web_results = []
-            for (target, domain), subdomains in discovered.items():
+            pending_dns = {(job.result.target, job.domain) for job in dns_futures.values()}
+            for target, domain in discovered.keys() - pending_dns:
+                subdomains = discovered.pop((target, domain))
                 if subdomains:
                     unique = dict(subdomains)
                     server = by_target[target].scanned_address or target
@@ -1856,20 +1800,11 @@ def _run_check_stages(
                     key = (item.target, item.label)
                     if key not in offered_downloads:
                         offered_downloads.add(key)
-                        console.print(Text.assemble(
-                            ("[+]", "green"),
-                            f" {item.target}: FTP login accepted as {check.username}; choose follow-ups.",
-                        ))
                         downloads.append((by_target[item.target], check))
             items = list(plan_service_check_followups(completed, planned))
             planned.extend(items)
-            if deferred_ffuf is not None and not (items or web_results or downloads):
-                web_results = []
-                batch = scheduler.submit(deferred_ffuf)
-                batches.append(batch)
-                deferred_ffuf = None
 
-        check_failures = prompt_failures
+        check_failures = 0
         for result in results:
             _print_section(console, f"{result.target} | Additional Service Checks")
             checks = [check for item, check in completed if item.target == result.target]
@@ -2022,6 +1957,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             check_failures, dns_failures, ffuf_failures, ftp_failures = _run_check_stages(
                 completed_results, args.timeout, args.jobs, args.wordlist, console, errors,
+                dns_domain=args.dns_domain, ftp_retry_anonymous=args.ftp_retry_anonymous,
             )
         except ScanError as exc:
             check_failures += 1

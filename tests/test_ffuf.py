@@ -184,7 +184,7 @@ class FfufTests(unittest.TestCase):
         self.assertIn("● https://example.test:443 ffuf: 1 result(s)", stdout.getvalue())
         self.assertIn("https://example.test:443/admin [200] 123 bytes", stdout.getvalue())
 
-    def test_main_prompts_for_detected_web_service_after_scanning(self) -> None:
+    def test_main_runs_ffuf_without_prompting_after_scanning(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
         console = Console(file=stdout, force_terminal=True, width=120)
         errors = Console(file=stderr, force_terminal=False)
@@ -200,7 +200,7 @@ class FfufTests(unittest.TestCase):
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
                 patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=["yes", ""]) as prompt,
+                patch.object(console, "input", side_effect=AssertionError("unexpected prompt")) as prompt,
                 patch("scanpilot.cli._run_ffuf", return_value=Path("result.json")) as run,
                 patch("scanpilot.cli._ffuf_results", return_value=[]),
                 patch("scanpilot.cli._ffuf_request_errors", return_value=0),
@@ -210,9 +210,8 @@ class FfufTests(unittest.TestCase):
                 ])
 
         self.assertEqual(code, 0)
-        self.assertEqual(prompt.call_count, 2)
+        prompt.assert_not_called()
         run.assert_called_once()
-        self.assertIn("http://192.0.2.10:80", str(prompt.call_args_list[0].args[0]))
         self.assertIn("ffuf: 0 result(s)", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 

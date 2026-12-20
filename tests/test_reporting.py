@@ -14,6 +14,32 @@ from scanpilot.service_checks import ServiceCheck
 
 
 class ServiceOutputTests(unittest.TestCase):
+    def test_cached_nmap_ftp_listing_is_hidden_only_when_already_displayed(self) -> None:
+        service = DetectedService(21, "tcp", "ftp")
+        observation = ServiceObservation(service, scripts=(
+            NmapScript("ftp-anon", "Anonymous FTP login allowed (FTP code 230)\nexample.txt"),
+        ))
+        checks = (
+            ServiceCheck("FTP 21/tcp", "Checking anonymous login", "success",
+                         "Login accepted", username="anonymous"),
+            ServiceCheck("FTP listing 21/tcp", "Listing top-level entries", "success",
+                         "example.txt", nmap_evidence=True),
+        )
+        for displayed in (True, False):
+            with self.subTest(displayed=displayed), tempfile.TemporaryDirectory(
+                dir=Path(__file__).parent
+            ) as temp:
+                output = io.StringIO()
+                result = ScanResult(
+                    "host", Path(temp), (21,), (), (), (), (service,),
+                    displayed_services=(observation,) if displayed else (),
+                    observations=(observation,),
+                )
+                _print_checks(result, 15, Console(file=output), Console(file=io.StringIO()),
+                              lambda *_: None, prepared_checks=checks)
+                self.assertEqual("example.txt" in output.getvalue(), not displayed)
+                self.assertIn("example.txt", (Path(temp) / "service-checks.txt").read_text())
+
     def test_devel_ftp_listing_is_shown_even_when_nmap_reported_it(self) -> None:
         listing = (
             "03-18-17  01:06AM       <DIR>          aspnet_client\n"

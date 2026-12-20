@@ -94,6 +94,110 @@ class DNSPlanningTests(unittest.TestCase):
 
 
 class CheckStageTests(unittest.TestCase):
+    def test_running_ffuf_does_not_block_new_service_followup_approvals(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
+        ffuf_started = threading.Event()
+        nfs_started = threading.Event()
+
+        def check(item, timeout):
+            if item.kind == "rpc-list":
+                details = "program vers proto port service\n100003 3 tcp 2049 nfs"
+            else:
+                self.assertEqual(item.kind, "nfs-exports")
+                self.assertTrue(ffuf_started.wait(5))
+                nfs_started.set()
+                details = "Export list for host:"
+            return ServiceCheck(item.label, item.action, "success", details)
+
+        def ffuf(*_):
+            ffuf_started.set()
+            self.assertTrue(nfs_started.wait(5))
+            return root / "ffuf-http-80.json"
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            root = Path(temp)
+            wordlist = root / "words"
+            wordlist.write_text("test\n")
+            result = ScanResult(
+                "host", root, (111, 80), (), (), (WebService(80, "http"),),
+                (DetectedService(111, "tcp", "rpcbind"),),
+            )
+            with (
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=["y", "y", "", "y"]),
+                patch("scanpilot.cli.execute_service_check", side_effect=check),
+                patch("scanpilot.cli._run_ffuf", side_effect=ffuf),
+                patch("scanpilot.cli._ffuf_results", return_value=[]),
+                patch("scanpilot.cli._ffuf_request_errors", return_value=0),
+            ):
+                self.assertEqual(
+                    _run_check_stages([result], 30, 2, wordlist, console, Console(file=io.StringIO())),
+                    (0, 0, 0, 0),
+                )
+
+    def test_ffuf_starts_after_rejected_ftp_login_without_download_prompt(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
+        prompts, events = [], []
+
+        def answer(prompt):
+            prompts.append(str(prompt))
+            return ("y", "y", "")[len(prompts) - 1]
+
+        def check(item, timeout):
+            events.append("login")
+            return ServiceCheck(item.label, item.action, "negative", "530 login rejected")
+
+        def ffuf(*_):
+            events.append("ffuf")
+            return root / "ffuf-http-80.json"
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            root = Path(temp)
+            wordlist = root / "words"
+            wordlist.write_text("test\n")
+            result = ScanResult(
+                "host", root, (21, 80), (), (), (WebService(80, "http"),),
+                (DetectedService(21, "tcp", "ftp"),),
+            )
+            with (
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=answer),
+                patch("scanpilot.cli.execute_service_check", side_effect=check),
+                patch("scanpilot.cli._run_ffuf", side_effect=ffuf),
+                patch("scanpilot.cli._ftp_download") as download,
+                patch("scanpilot.cli._ffuf_results", return_value=[]),
+                patch("scanpilot.cli._ffuf_request_errors", return_value=0),
+            ):
+                self.assertEqual(
+                    _run_check_stages([result], 30, 2, wordlist, console, Console(file=io.StringIO())),
+                    (0, 0, 0, 0),
+                )
+            download.assert_not_called()
+        self.assertEqual(events, ["login", "ffuf"])
+        self.assertEqual(len(prompts), 3)
+
+    def test_evidence_precedes_check_permissions_heading(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=True, no_color=True, width=200)
+        def scan(*, target, directory, **kwargs):
+            directory.mkdir(parents=True)
+            return ScanResult(
+                target, directory, (21,), (), (),
+                services=(DetectedService(21, "tcp", "ftp"),),
+            )
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            with (
+                patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", return_value="n"),
+                patch("scanpilot.cli.shutil.which", return_value="nmap"),
+                patch("scanpilot.cli.scan_target", side_effect=scan),
+            ):
+                self.assertEqual(main(["192.0.2.10", "--check", "--output-dir", temp]), 0)
+        text = output.getvalue()
+        self.assertLess(text.index("[*] Evidence:"), text.index("[Check Permissions]"))
+        self.assertNotIn("[192.0.2.10]", text)
+
     def test_rpc_nfs_and_mount_are_separately_approved_after_their_dependencies(self) -> None:
         console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
         errors = Console(file=io.StringIO(), width=200)
@@ -1165,8 +1269,8 @@ class ConsoleOutputTests(unittest.TestCase):
         errors = Console(file=io.StringIO(), width=200)
         owner = threading.get_ident()
         prompts = []
-        first = threading.Barrier(2, timeout=5)
-        second = threading.Barrier(2, timeout=5)
+        followups = threading.Barrier(3, timeout=5)
+        login_completed = threading.Event()
         login = ServiceCheck(
             "FTP 21/tcp", "Checking anonymous login", "success", "accepted", username="anonymous",
         )
@@ -1182,21 +1286,22 @@ class ConsoleOutputTests(unittest.TestCase):
         def check(item, timeout):
             if item.kind == "ftp-login":
                 self.assertEqual(len(prompts), 3)
-                first.wait()
+                login_completed.set()
                 return login
             self.assertEqual(item.kind, "ftp-listing")
             self.assertEqual(len(prompts), 5)
-            second.wait()
+            followups.wait()
             return listing
 
         def ffuf(*_):
-            self.assertEqual(len(prompts), 3)
-            first.wait()
+            self.assertTrue(login_completed.is_set())
+            self.assertEqual(len(prompts), 5)
+            followups.wait()
             return root / "ffuf-http-80.json"
 
         def ftp(*_):
             self.assertEqual(len(prompts), 5)
-            second.wait()
+            followups.wait()
             return download
 
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
@@ -1206,6 +1311,10 @@ class ConsoleOutputTests(unittest.TestCase):
             result = ScanResult(
                 "host", root, (21, 80), (), (), (WebService(80, "http"),),
                 (DetectedService(21, "tcp", "ftp"),),
+                displayed_services=(ServiceObservation(
+                    DetectedService(21, "tcp", "ftp"),
+                    scripts=(NmapScript("ftp-anon", "Anonymous FTP login allowed\nfile.txt"),),
+                ),),
             )
             with (
                 patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
@@ -1216,10 +1325,12 @@ class ConsoleOutputTests(unittest.TestCase):
                 patch("scanpilot.cli._ffuf_results", return_value=[]),
                 patch("scanpilot.cli._ffuf_request_errors", return_value=0),
             ):
-                self.assertEqual(_run_check_stages([result], 30, 2, wordlist, console, errors), (0, 0, 0, 0))
+                self.assertEqual(_run_check_stages([result], 30, 3, wordlist, console, errors), (0, 0, 0, 0))
             evidence = (root / "service-checks.txt").read_text()
             self.assertIn("file.txt", evidence)
             self.assertIn("downloaded", evidence)
+            self.assertIn("Top-level listing:", console.file.getvalue())
+            self.assertIn("file.txt", console.file.getvalue())
 
     def test_discovery_and_nmap_results_are_visible_before_service_checks(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -1468,7 +1579,8 @@ class ConsoleOutputTests(unittest.TestCase):
         self.assertRegex(
             stdout.getvalue(), r"Evidence directory:[\s\S]*?\[Scan Progress\]\n\n\[\*\] 192\.0\.2\.10:"
         )
-        self.assertIn("[192.0.2.10]", stdout.getvalue())
+        self.assertIn("[*] Evidence:", stdout.getvalue())
+        self.assertNotIn("[192.0.2.10]", stdout.getvalue())
         self.assertIn("[Scan Summary]\n\n[+] Finished:", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 

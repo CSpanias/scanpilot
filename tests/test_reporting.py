@@ -14,7 +14,7 @@ from scanpilot.service_checks import ServiceCheck
 
 
 class ServiceOutputTests(unittest.TestCase):
-    def test_devel_ftp_and_http_render_new_information_without_duplicate_listings(self) -> None:
+    def test_devel_ftp_listing_is_shown_even_when_nmap_reported_it(self) -> None:
         listing = (
             "03-18-17  01:06AM       <DIR>          aspnet_client\n"
             "03-17-17  04:37PM                  689 iisstart.htm\n"
@@ -53,19 +53,21 @@ class ServiceOutputTests(unittest.TestCase):
             evidence = (Path(temp_dir) / "service-checks.txt").read_text(encoding="utf-8")
         text = output.getvalue()
         self.assertEqual(failures, 0)
-        self.assertEqual(text.count("aspnet_client"), 1)
-        self.assertEqual(text.count("iisstart.htm"), 1)
+        self.assertEqual(text.count("aspnet_client"), 2)
+        self.assertEqual(text.count("iisstart.htm"), 2)
         self.assertIn("Name", text)
         self.assertIn("Permissions", text)
         self.assertIn("184946", text)
         additional = text.split("Script output may be", 1)[1]
+        self.assertIn("Top-level listing:", additional)
+        self.assertIn("aspnet_client", additional)
         self.assertNotIn("Login accepted", additional)
         self.assertNotIn("Microsoft-IIS", additional)
         self.assertIn("Under Construction", additional)
         self.assertIn("X-Powered-By: ASP.NET", additional)
         self.assertIn(listing, evidence)
 
-    def test_ftp_changed_entries_and_unrecognized_formats_are_not_suppressed(self) -> None:
+    def test_ftp_listing_includes_unchanged_new_and_unrecognized_entries(self) -> None:
         service = DetectedService(21, "tcp", "ftp")
         old = "-rw-r--r-- 1 user group 10 Dec 20 2025 old.txt"
         new = "-rw-rw-rw- 1 user group 20 Dec 20 2025 new file.txt"
@@ -85,10 +87,30 @@ class ServiceOutputTests(unittest.TestCase):
                 _print_checks(result, 15, Console(file=output, width=160),
                               Console(file=io.StringIO()), lambda *_: None)
         text = output.getvalue()
-        self.assertNotIn("old.txt", text)
+        self.assertIn("old.txt", text)
         self.assertIn("new file.txt", text)
         self.assertIn("-rw-rw-rw-", text)
         self.assertIn("proprietary listing", text)
+
+    def test_approved_empty_ftp_listing_is_shown_after_nmap_listing(self) -> None:
+        service = DetectedService(21, "tcp", "ftp")
+        observation = ServiceObservation(service, scripts=(
+            NmapScript("ftp-anon", "Anonymous FTP login allowed (FTP code 230)\nold.txt"),
+        ))
+        checks = (
+            ServiceCheck("FTP 21/tcp", "Checking anonymous login", "success", "accepted", username="anonymous"),
+            ServiceCheck("FTP listing 21/tcp", "Listing top-level entries", "success", "Empty directory."),
+        )
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            result = ScanResult("host", Path(temp_dir), (21,), (), (), (), (service,),
+                                displayed_services=(observation,))
+            _print_checks(
+                result, 15, Console(file=output, width=160), Console(file=io.StringIO()),
+                lambda *_: None, prepared_checks=list(checks),
+            )
+        self.assertIn("Top-level listing:", output.getvalue())
+        self.assertIn("FTP directory is empty.", output.getvalue())
 
     def test_ftp_new_login_and_listing_errors_remain_visible(self) -> None:
         service = DetectedService(21, "tcp", "ftp")

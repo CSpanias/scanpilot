@@ -127,7 +127,7 @@ def collect_followups(
                         else:
                             evidence_paths.add(evidence)
                             ffuf_plan.append((result, service, selected))
-                            console.print(Text.assemble(("[*]", "cyan"), f" ffuf queued for {url}"))
+                            console.print(Text.assemble(("[*]", "cyan"), f" ffuf approved for {url}"))
                         console.print()
                         break
                 except EOFError:
@@ -246,6 +246,7 @@ class FollowupScheduler:
                     if check.status == "error":
                         ftp_failures += 1
                     destination = errors if check.status == "error" else console
+                    destination.print()
                     destination.print(Text.assemble(
                         ("[-]", "red") if check.status == "error" else ("[+]", "green"),
                         f" {_compact(check.summary or check.details)}",

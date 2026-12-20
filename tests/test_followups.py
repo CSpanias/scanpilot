@@ -111,6 +111,18 @@ class FollowupTests(unittest.TestCase):
         self.assertIn("ffuf prompts skipped in non-interactive mode", self.stderr.getvalue())
         self.assertIn("FTP download prompts skipped in non-interactive mode", self.stderr.getvalue())
 
+    def test_ftp_result_is_separated_from_preceding_output(self):
+        displayed = threading.Event()
+        def parse(output):
+            displayed.set()
+            return [("http://example.test/a", 200, 3)]
+        def download(*args):
+            self.assertTrue(displayed.wait(5))
+            return self.download
+        counts = self.run_followups(["y", "", "y"], parse_ffuf=parse, download_ftp=download)
+        self.assertEqual(counts, (0, 0))
+        self.assertIn("http://example.test/a [200] 3 bytes\n\n[+] done", self.stdout.getvalue())
+
     def test_wordlist_retry_change_and_skip(self):
         second = WebService(443, "https")
         result = ScanResult("host", self.root, (80, 443), (), (), (self.web, second))

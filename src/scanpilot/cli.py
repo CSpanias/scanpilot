@@ -12,7 +12,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from textwrap import dedent
@@ -543,7 +542,7 @@ def _print_services(target: str, detection: ServiceDetection, console: Console) 
 
 
 def _print_result(result: ScanResult, console: Console) -> None:
-    _print_section(console, result.target)
+    console.print()
     console.print(Text.assemble(("[*]", "cyan"), f" Evidence: {result.directory}"))
 
 
@@ -759,29 +758,16 @@ def _print_checks(
                     duplicates_hidden = True
                 if listing is not None and listing.status == "success":
                     lines = [] if listing.details == "Empty directory." else listing.details.splitlines()
-                    if script is not None:
-                        nse_lines = _ftp_nse_lines(script)
-                        seen = Counter(
-                            " ".join(line.removesuffix(" [NSE: writeable]").split())
-                            for line in (nse_lines or [])[:20]
-                        )
-                        new_lines = []
-                        for line in lines:
-                            key = " ".join(line.split())
-                            if seen[key]:
-                                seen[key] -= 1
-                                duplicates_hidden = True
-                            else:
-                                new_lines.append(line)
-                        lines = new_lines
+                    console.print(Text.assemble(
+                        ("●", "red"), f" {port}/tcp      ftp          Top-level listing:"
+                    ))
                     if lines:
                         console.print(Padding(_ftp_listing_rows(lines[:20]), (0, 0, 0, 2), expand=False))
                         if len(lines) > 20:
                             console.print(Text(f"  {len(lines) - 20} more FTP entries; see service-checks.txt"))
-                        displayed += 1
-                    elif script is None or not _ftp_nse_lines(script):
+                    else:
                         console.print(Text("  FTP directory is empty."))
-                        displayed += 1
+                    displayed += 1
                 elif listing is not None:
                     errors.print(Text.assemble(
                         ("!", "yellow"), f" {port}/tcp      ftp          {_compact_output(listing.summary or listing.details)}"
@@ -1740,6 +1726,11 @@ def _run_check_stages(
     items = [item for result in results for item in plan_service_checks(result)]
     planned = list(items)
     completed: list[tuple[ServiceCheckPlanItem, ServiceCheck]] = []
+    if sys.stdin.isatty() and console.is_terminal and (
+        any(item.kind != "skipped" for item in items)
+        or any(result.web_services for result in results)
+    ):
+        _print_section(console, "Check Permissions")
     dns_jobs = _plan_dns_jobs(results, console, errors)
     web_results = results
     downloads: list[tuple[ScanResult, ServiceCheck]] = []
@@ -1748,6 +1739,8 @@ def _run_check_stages(
     prompt_failures = 0
     input_ended = False
     batches = []
+    deferred_ffuf: FollowupPlan | None = None
+    initial_stage = True
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as executor:
         scheduler = FollowupScheduler(
@@ -1779,6 +1772,21 @@ def _run_check_stages(
                 FollowupPlan((), (), timeout, FollowupFailures(0, 0)) if input_ended
                 else collect_followups(web_results, downloads, wordlist, timeout, console, errors)
             )
+            if initial_stage and any(item.kind == "ftp-login" for item in approved):
+                deferred_ffuf = followup_plan
+                followup_plan = FollowupPlan((), (), timeout, FollowupFailures(0, 0))
+            elif deferred_ffuf is not None:
+                followup_plan = FollowupPlan(
+                    deferred_ffuf.ffuf + followup_plan.ffuf,
+                    deferred_ffuf.ftp + followup_plan.ftp,
+                    timeout,
+                    FollowupFailures(
+                        deferred_ffuf.failures.ffuf + followup_plan.failures.ffuf,
+                        deferred_ffuf.failures.ftp + followup_plan.failures.ftp,
+                    ),
+                )
+                deferred_ffuf = None
+            initial_stage = False
             mounts = [item for item in approved if item.kind == "nfs-mount"]
             if mounts and sys.platform == "linux" and os.geteuid() != 0:
                 sudo = shutil.which("sudo")
@@ -1801,6 +1809,10 @@ def _run_check_stages(
                     approved = [item for item in approved if item.kind != "nfs-mount"]
 
             service_futures = {}
+            if approved:
+                console.print(Text.assemble(
+                    ("[*]", "cyan"), f" Running {len(approved)} approved service check(s)."
+                ))
             for item in approved:
                 if item.kind == "nfs-mount":
                     inspector = _nfs_inspector(
@@ -1816,7 +1828,7 @@ def _run_check_stages(
             }
             batch = scheduler.submit(followup_plan)
             batches.append(batch)
-            concurrent.futures.wait([*service_futures, *dns_futures, *batch.futures])
+            concurrent.futures.wait([*service_futures, *dns_futures])
             for future, item in service_futures.items():
                 completed.append((item, future.result()))
             discovered: dict[tuple[str, str], list[tuple[str, str]]] = {}
@@ -1844,9 +1856,18 @@ def _run_check_stages(
                     key = (item.target, item.label)
                     if key not in offered_downloads:
                         offered_downloads.add(key)
+                        console.print(Text.assemble(
+                            ("[+]", "green"),
+                            f" {item.target}: FTP login accepted as {check.username}; choose follow-ups.",
+                        ))
                         downloads.append((by_target[item.target], check))
             items = list(plan_service_check_followups(completed, planned))
             planned.extend(items)
+            if deferred_ffuf is not None and not (items or web_results or downloads):
+                web_results = []
+                batch = scheduler.submit(deferred_ffuf)
+                batches.append(batch)
+                deferred_ffuf = None
 
         check_failures = prompt_failures
         for result in results:

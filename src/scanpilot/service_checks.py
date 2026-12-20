@@ -9,7 +9,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Callable, Iterable, Literal
 
 from .scanner import DetectedService, ScanResult, WebService, _web_url
 
@@ -501,6 +501,195 @@ def _command_check(
     if not result.stdout.strip():
         return ServiceCheck(label, action, "error", output or f"{program} returned no output.")
     return ServiceCheck(label, action, "success", output)
+
+
+ServiceCheckKind = Literal[
+    "ftp-login", "ftp-listing", "http-whatweb", "dns-soa", "smb-shares",
+    "redis-ping", "rpc-list", "nfs-exports", "nfs-mount", "skipped",
+]
+
+
+@dataclass(frozen=True)
+class ServiceCheckPlanItem:
+    """One selectable action. Follow-up items always require separate approval."""
+
+    kind: ServiceCheckKind
+    target: str
+    label: str
+    action: str
+    service: DetectedService | None = None
+    username: str | None = None
+    export: str | None = None
+    details: str | None = None
+
+    @property
+    def key(self) -> tuple[object, ...]:
+        """Stable identity for deduplicating plans, including across stages."""
+        if self.kind in {"rpc-list", "nfs-exports"}:
+            return (self.kind, self.target)
+        if self.kind == "nfs-mount":
+            return (self.kind, self.target, self.export)
+        if self.service is None:
+            raise ValueError(f"{self.kind} requires a service")
+        key: tuple[object, ...] = (
+            self.kind, self.target, self.service.port, self.service.protocol,
+        )
+        return key + (self.service.name,) if self.kind == "skipped" else key
+
+
+def plan_service_checks(result: ScanResult) -> tuple[ServiceCheckPlanItem, ...]:
+    """Plan initial actions without executing network requests or prompting."""
+    items: list[ServiceCheckPlanItem] = []
+    seen: set[tuple[object, ...]] = set()
+    for service in result.services:
+        name, port, protocol = service.name, service.port, service.protocol
+        label = f"{name.upper()} {port}/{protocol}"
+        details = None
+        if protocol == "tcp" and name.startswith("http"):
+            kind, action = "http-whatweb", "Identifying web technologies"
+        elif protocol == "tcp" and (name == "ftps" or (name == "ftp" and service.tls)):
+            kind, label, action = "skipped", f"FTP {port}/tcp", "Checking anonymous login"
+            details = "FTPS requires a TLS-capable client."
+        elif protocol == "tcp" and name == "ftp":
+            kind, label, action = "ftp-login", f"FTP {port}/tcp", "Checking anonymous login"
+        elif name in {"nfs", "mountd"}:
+            kind, label, action = "nfs-exports", "NFS", "Listing exports"
+        elif name in {"rpcbind", "nlockmgr"}:
+            kind, label, action = "rpc-list", "RPC", "Listing registered RPC services"
+        elif name == "domain":
+            kind, action = "dns-soa", "Querying root SOA"
+        elif protocol == "tcp" and name in {"microsoft-ds", "netbios-ssn"}:
+            kind, action = "smb-shares", "Listing SMB shares with an empty username and password"
+            if service.smb_host_evidence:
+                action += " (SMB host-script evidence; port unconfirmed)"
+        elif protocol == "tcp" and name == "redis":
+            kind, action = "redis-ping", "Checking Redis PING without authentication"
+        else:
+            kind = "skipped"
+            if protocol == "tcp" and name in {"ssh", "mysql", "postgresql", "postgres"}:
+                action, details = "Login", "Credentials required; see Nmap output."
+            else:
+                action, details = "Service check", "No automated check; see Nmap output."
+        item = ServiceCheckPlanItem(kind, result.target, label, action, service, details=details)
+        if item.key not in seen:
+            items.append(item)
+            seen.add(item.key)
+    return tuple(items)
+
+
+def plan_service_check_followups(
+    completed: Iterable[tuple[ServiceCheckPlanItem, ServiceCheck]],
+    planned: Iterable[ServiceCheckPlanItem],
+) -> tuple[ServiceCheckPlanItem, ...]:
+    """Plan, but do not approve or execute, follow-ups to successful actions.
+
+    Pass all previously planned or approved items in ``planned``, including
+    unselected items, to avoid proposing them again. Pair each result with the
+    exact item that produced it; malformed and failed results have no follow-up.
+    """
+    completed = tuple(completed)
+    seen = {item.key for item in planned}
+    seen.update(item.key for item, _ in completed)
+    followups: list[ServiceCheckPlanItem] = []
+    for item, check in completed:
+        if (
+            check.status != "success" or check.service != item.label
+            or check.action != item.action
+        ):
+            continue
+        candidates: list[ServiceCheckPlanItem] = []
+        if item.kind == "ftp-login" and item.service is not None and check.username:
+            candidates.append(ServiceCheckPlanItem(
+                "ftp-listing", item.target, f"FTP listing {item.service.port}/tcp",
+                "Listing top-level entries", item.service, username=check.username,
+            ))
+        elif item.kind == "rpc-list":
+            rows = _rpc_rows(check.details)
+            if rows is not None and any(row[0] in {"100003", "100005"} for row in rows):
+                candidates.append(ServiceCheckPlanItem(
+                    "nfs-exports", item.target, "NFS", "Listing exports",
+                ))
+        elif item.kind == "nfs-exports":
+            exports = _nfs_exports(check.details)
+            if exports is not None:
+                candidates.extend(
+                    ServiceCheckPlanItem(
+                        "nfs-mount", item.target, "NFS mount", f"Inspecting {export}",
+                        export=export,
+                    )
+                    for export, _ in exports
+                )
+        for candidate in candidates:
+            if candidate.key not in seen:
+                seen.add(candidate.key)
+                followups.append(candidate)
+    return tuple(followups)
+
+
+def execute_service_check(item: ServiceCheckPlanItem, timeout: int) -> ServiceCheck:
+    """Execute only the selected item, without prompting or scheduling follow-ups.
+
+    Expected operational failures are returned as error checks by the existing
+    helpers. Invalid or incomplete plan items raise ValueError; unexpected
+    helper exceptions propagate to the caller.
+    """
+    kind, target, label, action, service = (
+        item.kind, item.target, item.label, item.action, item.service
+    )
+    if kind == "skipped":
+        if service is None or item.details is None:
+            raise ValueError("skipped item requires a service and details")
+        return ServiceCheck(label, action, "skipped", item.details)
+    if kind == "rpc-list":
+        return _command_check(label, action, "rpcinfo", ["-p", target], timeout)
+    if kind == "nfs-exports":
+        return _command_check(label, action, "showmount", ["-e", target], timeout)
+    if kind == "nfs-mount":
+        if not item.export:
+            raise ValueError("nfs-mount requires an export")
+        return _nfs_mount_check(target, item.export, timeout)
+    if kind not in {"ftp-login", "ftp-listing", "http-whatweb", "dns-soa", "smb-shares", "redis-ping"}:
+        raise ValueError(f"unknown service check kind: {kind}")
+    if service is None:
+        raise ValueError(f"{kind} requires a service")
+    port = service.port
+    if kind == "ftp-login":
+        return _ftp_check(target, service, timeout)
+    if kind == "ftp-listing":
+        if not item.username:
+            raise ValueError("ftp-listing requires a username")
+        return _ftp_listing(target, port, item.username, timeout)
+    if kind == "http-whatweb":
+        scheme: Literal["http", "https"] = (
+            "https" if service.tls or service.name.startswith("https") else "http"
+        )
+        url = _web_url(target, WebService(port, scheme))
+        check = _command_check(
+            label, action, "whatweb",
+            ["--color=never", "--follow-redirect=never", "-a", "1", url], timeout,
+        )
+        if check.status == "success":
+            return ServiceCheck(label, action, "success", f"Technology fingerprint:\n{check.details}")
+        return check
+    if kind == "dns-soa":
+        args = [f"@{target}", "-p", str(port), ".", "SOA", "+noall", "+comments", "+answer", "+tries=1"]
+        if service.protocol == "tcp":
+            args.append("+tcp")
+        return _command_check(label, action, "dig", args, timeout)
+    if kind == "smb-shares":
+        return _command_check(
+            label, action, "smbclient", ["-L", target, "-U", "%", "-N", "-p", str(port)], timeout,
+        )
+    args = ["-h", target, "-p", str(port)]
+    if service.tls:
+        args.append("--tls")
+    args.append("PING")
+    check = _command_check(label, action, "redis-cli", args, timeout)
+    if check.status == "success":
+        if check.details.strip() == "PONG":
+            return ServiceCheck(label, action, "success", "PING accepted without authentication.")
+        return ServiceCheck(label, action, "negative", check.details)
+    return check
 
 
 def run_service_checks(

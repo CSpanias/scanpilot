@@ -12,8 +12,8 @@ from rich.console import Console
 
 from scanpilot import __version__
 from scanpilot.cli import (
-    _add_hosts_entry, _axfr_subdomains, _build_parser, _direct_axfr, _fierce_subdomains,
-    _new_run_directory, _prepare_subdomains,
+    _add_hosts_entry, _axfr_subdomains, _build_parser, _direct_axfr, _execute_dns_job, _fierce_subdomains,
+    _new_run_directory, _plan_dns_jobs, _prepare_subdomains, _run_check_stages,
     _print_checks, _print_ports, _print_services, _prompt_fierce, _prompt_ftp_downloads, main,
 )
 from scanpilot.scanner import (
@@ -35,6 +35,146 @@ uploads.friendzone.red. 604800 IN A 127.0.0.1
 friendzone.red. 604800 IN SOA localhost. root.localhost. 2 604800 86400 2419200 604800
 ;; XFR size: 8 records (messages 1, bytes 289)
 """
+
+
+class DNSPlanningTests(unittest.TestCase):
+    def test_domain_and_individual_approvals_are_collected_without_executing_checks(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True, no_color=True)
+        errors = Console(file=io.StringIO())
+        result = ScanResult(
+            "host", Path("evidence"), (53,), (), (),
+            services=(DetectedService(53, "tcp", "domain"),),
+            certificate_domains=("example.test",), scanned_address="192.0.2.1",
+        )
+        with (
+            patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+            patch.object(console, "input", side_effect=["y", "n", ""]),
+            patch("scanpilot.cli._direct_axfr") as axfr,
+            patch("scanpilot.cli._command_check") as fierce,
+        ):
+            jobs = _plan_dns_jobs([result], console, errors)
+        self.assertEqual([(job.kind, job.domain, job.server) for job in jobs], [
+            ("axfr", "example.test", "192.0.2.1")
+        ])
+        axfr.assert_not_called()
+        fierce.assert_not_called()
+
+    def test_noninteractive_dns_jobs_are_skipped(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True, no_color=True)
+        output = io.StringIO()
+        result = ScanResult(
+            "192.0.2.1", Path("evidence"), (53,), (), (),
+            services=(DetectedService(53, "tcp", "domain"),),
+        )
+        with patch("scanpilot.cli.sys.stdin.isatty", return_value=False):
+            self.assertEqual(_plan_dns_jobs([result], console, Console(file=output)), [])
+        self.assertEqual(output.getvalue().count("skipped (non-interactive)"), 2)
+
+    def test_fierce_remains_available_when_scan_has_no_ip(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True, no_color=True)
+        errors = Console(file=io.StringIO())
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            result = ScanResult(
+                "host", Path(temp), (53,), (), (),
+                services=(DetectedService(53, "tcp", "domain"),),
+            )
+            with (
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=["y", "example.test"]),
+                patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.1", 0))]) as lookup,
+                patch("scanpilot.cli._command_check", return_value=ServiceCheck(
+                    "DNS", "Fierce enumeration", "success", "Zone: failure"
+                )) as command,
+            ):
+                jobs = _plan_dns_jobs([result], console, errors)
+                self.assertEqual([job.kind for job in jobs], ["fierce"])
+                lookup.assert_not_called()
+                self.assertEqual(_execute_dns_job(jobs[0], 30, console, errors), ((), 0))
+                self.assertIn("192.0.2.1", command.call_args.args[3])
+
+
+class CheckStageTests(unittest.TestCase):
+    def test_rpc_nfs_and_mount_are_separately_approved_after_their_dependencies(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
+        errors = Console(file=io.StringIO(), width=200)
+        events = []
+        owner = threading.get_ident()
+
+        def approve(prompt, *_):
+            self.assertEqual(threading.get_ident(), owner)
+            events.append(("approve", prompt))
+            return True
+
+        def execute(item, timeout):
+            events.append(("run", item.kind))
+            if item.kind == "rpc-list":
+                details = "program vers proto port service\n100003 3 tcp 2049 nfs"
+            else:
+                self.assertEqual(item.kind, "nfs-exports")
+                details = "Export list for host:\n/share *"
+            return ServiceCheck(item.label, item.action, "success", details)
+
+        def inspect(target, export, timeout):
+            self.assertNotEqual(threading.get_ident(), owner)
+            events.append(("run", "nfs-mount"))
+            return ServiceCheck("NFS mount", f"Inspecting {export}", "success", "inspected")
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            result = ScanResult(
+                "host", Path(temp), (111,), (), (),
+                services=(DetectedService(111, "tcp", "rpcbind"),),
+            )
+            with (
+                patch("scanpilot.cli._approve", side_effect=approve),
+                patch("scanpilot.cli.execute_service_check", side_effect=execute),
+                patch("scanpilot.cli._nfs_inspector", return_value=inspect),
+            ):
+                self.assertEqual(_run_check_stages([result], 30, 2, Path(temp), console, errors), (0, 0, 0, 0))
+        self.assertEqual([kind for kind, _ in events], ["approve", "run"] * 3)
+        self.assertEqual([value for kind, value in events if kind == "run"], [
+            "rpc-list", "nfs-exports", "nfs-mount",
+        ])
+
+    def test_noninteractive_service_checks_do_not_run(self) -> None:
+        output = io.StringIO()
+        console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            result = ScanResult(
+                "host", Path(temp), (21,), (), (),
+                services=(DetectedService(21, "tcp", "ftp"),),
+            )
+            with (
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=False),
+                patch("scanpilot.cli.execute_service_check") as execute,
+            ):
+                self.assertEqual(
+                    _run_check_stages([result], 30, 2, Path(temp), console, Console(file=output)),
+                    (0, 0, 0, 0),
+                )
+            execute.assert_not_called()
+            self.assertIn("skipped", output.getvalue())
+
+    def test_eof_during_approvals_preserves_approved_check_evidence(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
+        errors = io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            result = ScanResult(
+                "host", Path(temp), (21, 2121), (), (),
+                services=(DetectedService(21, "tcp", "ftp"), DetectedService(2121, "tcp", "ftp")),
+            )
+            with (
+                patch("scanpilot.cli._approve", side_effect=[True, ScanError("Input ended")]),
+                patch("scanpilot.cli.execute_service_check", return_value=ServiceCheck(
+                    "FTP 21/tcp", "Checking anonymous login", "negative", "Login rejected"
+                )) as execute,
+            ):
+                self.assertEqual(
+                    _run_check_stages([result], 30, 2, Path(temp), console, Console(file=errors)),
+                    (1, 0, 0, 0),
+                )
+            execute.assert_called_once()
+            self.assertIn("Login rejected", (Path(temp) / "service-checks.txt").read_text())
+            self.assertIn("remaining approvals skipped", errors.getvalue())
 
 
 def _saved_xml(target: str, protocol: str, count: int, ports: str, services: str = "") -> str:
@@ -118,7 +258,7 @@ class SavedScanTests(unittest.TestCase):
             with (
                 patch("scanpilot.cli.Console", side_effect=[console, Console(file=io.StringIO())]),
                 patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=["", ""]) as prompt,
+                patch.object(console, "input", side_effect=["", "n", "y", "", "n", "n", "n"]) as prompt,
                 patch("scanpilot.cli.scan_target") as scan,
                 patch("scanpilot.cli.run_service_checks", return_value=()),
                 patch("scanpilot.cli.socket.getaddrinfo", return_value=[(2, 2, 17, "", ("192.0.2.10", 0))]),
@@ -132,8 +272,8 @@ class SavedScanTests(unittest.TestCase):
                 code = main(["192.0.2.10", "--check", "--output-dir", str(base)])
             self.assertEqual(code, 0)
             scan.assert_not_called()
-            self.assertEqual(prompt.call_count, 2)
-            self.assertIn("[friendzone.red]", str(prompt.call_args_list[1].args[0]))
+            self.assertEqual(prompt.call_count, 7)
+            self.assertIn("[friendzone.red]", str(prompt.call_args_list[3].args[0]))
             self.assertEqual(fierce.call_args.args[3][1], "friendzone.red")
 
     def test_rejects_missing_incomplete_and_wrong_target_xml(self) -> None:
@@ -171,19 +311,16 @@ class SavedScanTests(unittest.TestCase):
                 patch.object(console, "input", return_value="") as prompt,
                 patch("scanpilot.cli.shutil.which", return_value=None) as which,
                 patch("scanpilot.cli.scan_target") as scan,
-                patch("scanpilot.cli.run_service_checks", return_value=()) as checks,
-                patch("scanpilot.cli._prompt_fierce", return_value=0),
-                patch("scanpilot.cli._prompt_ffuf", return_value=0) as ffuf,
-                patch("scanpilot.cli._prompt_ftp_downloads", return_value=0),
+                patch("scanpilot.cli._run_check_stages", return_value=(0, 0, 0, 0)) as checks,
             ):
                 code = main(["192.0.2.10", "--check", "--udp", "--output-dir", str(base)])
             self.assertEqual(code, 0)
             which.assert_not_called()
             scan.assert_not_called()
             prompt.assert_called_once()
-            result = checks.call_args.args[0]
+            result = checks.call_args.args[0][0]
             self.assertEqual(result.udp_open, (53,))
-            self.assertEqual(ffuf.call_args.args[0][0].web_services, (WebService(80, "http"),))
+            self.assertEqual(result.web_services, (WebService(80, "http"),))
             self.assertIn(str(newest.resolve()), (result.directory / "scan-source.txt").read_text())
             self.assertEqual((newest / "service-checks.txt").read_text(), "original evidence")
             self.assertNotEqual(result.directory, older)
@@ -236,14 +373,12 @@ class SavedScanTests(unittest.TestCase):
                 patch.object(console, "input", return_value=""),
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan) as scan,
-                patch("scanpilot.cli.run_service_checks", return_value=()) as checks,
-                patch("scanpilot.cli._prompt_ffuf", return_value=0),
-                patch("scanpilot.cli._prompt_ftp_downloads", return_value=0),
+                patch("scanpilot.cli._run_check_stages", return_value=(0, 0, 0, 0)) as checks,
             ):
                 code = main(["-iL", str(targets), "--check", "--jobs", "2", "--output-dir", str(base)])
             self.assertEqual(code, 0)
             self.assertEqual(scan.call_args.kwargs["target"], "192.0.2.11")
-            self.assertEqual({call.args[0].target for call in checks.call_args_list}, {
+            self.assertEqual({result.target for result in checks.call_args.args[0]}, {
                 "192.0.2.10", "192.0.2.11",
             })
 
@@ -424,7 +559,7 @@ class ConsoleOutputTests(unittest.TestCase):
                 patch("scanpilot.cli._HOSTS_PATH", hosts),
                 patch("scanpilot.cli.sys.platform", "linux"),
                 patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=["", "y", "n", "y", ""]),
+                patch.object(console, "input", side_effect=["n", "y", "", "n", "n", "y", "y", ""]),
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
                 patch("scanpilot.cli.run_service_checks", return_value=()),
@@ -476,7 +611,9 @@ class ConsoleOutputTests(unittest.TestCase):
                 patch("scanpilot.cli._HOSTS_PATH", hosts),
                 patch("scanpilot.cli.sys.platform", "linux"),
                 patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
-                patch.object(console, "input", side_effect=["", "y", "y", "y", "n", "y", "", "n", "y", ""]) as prompt,
+                patch.object(console, "input", side_effect=[
+                    "y", "y", "", "n", "n", "y", "y", "y", "y", "", "n", "y", "",
+                ]) as prompt,
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
                 patch("scanpilot.cli.run_service_checks", return_value=()),
@@ -489,7 +626,7 @@ class ConsoleOutputTests(unittest.TestCase):
                 code = main(["friendzone", "--check", "--output-dir", str(root), "--wordlist", str(wordlist)])
             self.assertEqual(code, 0)
             self.assertEqual([call.args[2] for call in command.call_args_list], ["dig", "fierce"])
-            self.assertEqual(prompt.call_count, 10)
+            self.assertEqual(prompt.call_count, 13)
             for name in ("administrator1", "hr", "uploads"):
                 self.assertIn(f"10.129.1.107\t{name}.friendzone.red", hosts.read_text())
             self.assertEqual(
@@ -1023,31 +1160,66 @@ class ConsoleOutputTests(unittest.TestCase):
                     download.assert_called_once_with(result.target, 21, "ftp", result.directory, 15)
                     self.assertIn("partial files retained", (result.directory / "service-checks.txt").read_text())
 
-    def test_ftp_downloads_are_deferred_until_checks_and_ffuf_complete(self) -> None:
-        events = []
-        login = ServiceCheck("FTP 21/tcp", "Login", "success", "accepted", username="anonymous")
+    def test_service_ffuf_and_ftp_followups_share_approval_first_stages(self) -> None:
+        console = Console(file=io.StringIO(), force_terminal=True, no_color=True, width=200)
+        errors = Console(file=io.StringIO(), width=200)
+        owner = threading.get_ident()
+        prompts = []
+        first = threading.Barrier(2, timeout=5)
+        second = threading.Barrier(2, timeout=5)
+        login = ServiceCheck(
+            "FTP 21/tcp", "Checking anonymous login", "success", "accepted", username="anonymous",
+        )
+        listing = ServiceCheck("FTP listing 21/tcp", "Listing top-level entries", "success", "file.txt")
+        download = ServiceCheck("FTP download 21/tcp", "Downloading files", "success", "downloaded")
+        answers = iter(("y", "y", "", "y", "y"))
 
-        def fake_scan(*, target, directory, **kwargs):
-            directory.mkdir(parents=True)
-            return ScanResult(target, directory, (21,), (), (), (), (DetectedService(21, "tcp", "ftp"),))
+        def answer(prompt):
+            self.assertEqual(threading.get_ident(), owner)
+            prompts.append(str(prompt))
+            return next(answers)
 
-        def checks(*args):
-            events.append("checks")
-            return (login,)
+        def check(item, timeout):
+            if item.kind == "ftp-login":
+                self.assertEqual(len(prompts), 3)
+                first.wait()
+                return login
+            self.assertEqual(item.kind, "ftp-listing")
+            self.assertEqual(len(prompts), 5)
+            second.wait()
+            return listing
+
+        def ffuf(*_):
+            self.assertEqual(len(prompts), 3)
+            first.wait()
+            return root / "ffuf-http-80.json"
+
+        def ftp(*_):
+            self.assertEqual(len(prompts), 5)
+            second.wait()
+            return download
 
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
+            root = Path(temp_dir)
+            wordlist = root / "words"
+            wordlist.write_text("test\n")
+            result = ScanResult(
+                "host", root, (21, 80), (), (), (WebService(80, "http"),),
+                (DetectedService(21, "tcp", "ftp"),),
+            )
             with (
-                patch("scanpilot.cli.shutil.which", return_value="nmap"),
-                patch("scanpilot.cli.scan_target", side_effect=fake_scan),
-                patch("scanpilot.cli.run_service_checks", side_effect=checks),
-                patch("scanpilot.cli._prompt_ffuf", side_effect=lambda *args: events.append("ffuf") or 0),
-                patch("scanpilot.cli._prompt_ftp_downloads", side_effect=lambda *args: events.append("ftp") or 0) as prompt,
-                contextlib.redirect_stdout(io.StringIO()),
+                patch("scanpilot.cli.sys.stdin.isatty", return_value=True),
+                patch.object(console, "input", side_effect=answer),
+                patch("scanpilot.cli.execute_service_check", side_effect=check),
+                patch("scanpilot.cli._run_ffuf", side_effect=ffuf),
+                patch("scanpilot.cli._ftp_download", side_effect=ftp),
+                patch("scanpilot.cli._ffuf_results", return_value=[]),
+                patch("scanpilot.cli._ffuf_request_errors", return_value=0),
             ):
-                code = main(["192.0.2.10", "--check", "--output-dir", temp_dir])
-        self.assertEqual(code, 0)
-        self.assertEqual(events, ["checks", "ffuf", "ftp"])
-        self.assertEqual(prompt.call_args.args[0][0][1], login)
+                self.assertEqual(_run_check_stages([result], 30, 2, wordlist, console, errors), (0, 0, 0, 0))
+            evidence = (root / "service-checks.txt").read_text()
+            self.assertIn("file.txt", evidence)
+            self.assertIn("downloaded", evidence)
 
     def test_discovery_and_nmap_results_are_visible_before_service_checks(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -1065,7 +1237,7 @@ class ConsoleOutputTests(unittest.TestCase):
             directory.mkdir(parents=True)
             return ScanResult(target, directory, (21,), (), (), (), (service,))
 
-        def fake_checks(*_args):
+        def fake_checks(item, timeout):
             current = stdout.getvalue()
             self.assertLess(current.index("[192.0.2.10 | TCP Open Ports]"), current.index("TCP service detection"))
             self.assertLess(current.index("TCP service detection"), current.index("vsftpd 3.0"))
@@ -1079,13 +1251,14 @@ class ConsoleOutputTests(unittest.TestCase):
             self.assertIn("State", current)
             self.assertIn("Service", current)
             self.assertIn("\n\n[*] 192.0.2.10: TCP service detection", current)
-            return ()
+            return ServiceCheck(item.label, item.action, "negative", "Login rejected")
 
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp_dir:
             with (
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
-                patch("scanpilot.cli.run_service_checks", side_effect=fake_checks),
+                patch("scanpilot.cli._approve", return_value=True),
+                patch("scanpilot.cli.execute_service_check", side_effect=fake_checks),
                 contextlib.redirect_stdout(stdout),
                 contextlib.redirect_stderr(stderr),
             ):
@@ -1140,7 +1313,7 @@ class ConsoleOutputTests(unittest.TestCase):
     def test_help_explains_scan_controls(self) -> None:
         help_text = " ".join(_build_parser().format_help().split())
         for expected in (
-            "targets to scan concurrently", "higher values increase load",
+            "concurrent target scans or approved checks", "higher values increase load",
             "Run applicable service checks after service detection",
             "per Nmap command, not per target", "host discovery is capped at 30 seconds",
             "service checks at 15", "2 is slower, 3 is normal",
@@ -1208,6 +1381,7 @@ class ConsoleOutputTests(unittest.TestCase):
             with (
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                patch("scanpilot.cli._approve", return_value=True),
                 patch("scanpilot.service_checks._ftp_check", return_value=ftp),
                 contextlib.redirect_stdout(stdout),
             ):
@@ -1233,6 +1407,7 @@ class ConsoleOutputTests(unittest.TestCase):
             with (
                 patch("scanpilot.cli.shutil.which", return_value="nmap"),
                 patch("scanpilot.cli.scan_target", side_effect=fake_scan),
+                patch("scanpilot.cli._approve", return_value=True),
                 patch(
                     "scanpilot.service_checks._command_check",
                     return_value=ServiceCheck("NFS", "Listing exports", "error", "showmount not found"),

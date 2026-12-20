@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from textwrap import dedent
 from typing import Callable, Literal
@@ -48,7 +48,12 @@ from .scanner import (
     target_directory_name,
 )
 from .reporting import summarize_service
-from .service_checks import ServiceCheck, _command_check, _ftp_download, _nfs_exports, _nfs_mount_check, _rpc_rows, run_service_checks
+from .followups import FollowupFailures, FollowupPlan, FollowupScheduler, collect_followups
+from .service_checks import (
+    ServiceCheck, ServiceCheckPlanItem, _command_check, _ftp_download, _nfs_exports,
+    _nfs_mount_check, _rpc_rows, execute_service_check, plan_service_check_followups,
+    plan_service_checks, run_service_checks,
+)
 from .targets import TargetError, load_targets, validate_target
 
 _HOSTS_PATH = Path("/etc/hosts")
@@ -103,7 +108,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     scan.add_argument(
         "--jobs", type=_positive_int, choices=range(1, 5), default=1,
-        help="Number of targets to scan concurrently; higher values increase load (default: 1)",
+        help="Maximum concurrent target scans or approved checks; higher values increase load (default: 1)",
     )
     scan.add_argument(
         "--timeout", type=_positive_int, default=1200, metavar="SECONDS",
@@ -140,6 +145,23 @@ def _prompt_input(console: Console, prompt: str) -> str:
         return console.input(Text(prompt))
     finally:
         console.print()
+
+
+def _approve(prompt: str, console: Console, errors: Console) -> bool:
+    if not sys.stdin.isatty() or not console.is_terminal:
+        errors.print(Text.assemble(("[!]", "yellow"), f" {prompt}: skipped (non-interactive)."))
+        return False
+    while True:
+        try:
+            answer = _prompt_input(console, f"{prompt}? [y/N]: ").strip().lower()
+        except EOFError as exc:
+            raise ScanError("Input ended while requesting check approval") from exc
+        if answer in {"", "n", "no"}:
+            console.print(Text(f"Skipped: {prompt}", style="dim"))
+            return False
+        if answer in {"y", "yes"}:
+            return True
+        console.print(Text("Please enter y or n.", style="yellow"))
 
 
 def _get_targets(args: argparse.Namespace) -> list[str]:
@@ -607,8 +629,12 @@ def _print_checks(
     mount_check: Callable[[str, str, int], ServiceCheck] | None = None,
     before_output: Callable[[], None] = lambda: None,
     pending_ftp: list[tuple[ScanResult, ServiceCheck]] | None = None,
+    prepared_checks: list[ServiceCheck] | None = None,
 ) -> int:
-    checks = run_service_checks(result, min(timeout, 15), on_start, lambda _: None, mount_check)
+    checks = (
+        prepared_checks if prepared_checks is not None
+        else run_service_checks(result, min(timeout, 15), on_start, lambda _: None, mount_check)
+    )
     if pending_ftp is not None:
         pending_ftp.extend(
             (result, check) for check in checks
@@ -1061,6 +1087,140 @@ def _prepare_subdomains(
     return failures
 
 
+@dataclass(frozen=True)
+class _DNSJob:
+    result: ScanResult
+    domain: str
+    kind: Literal["axfr", "fierce"]
+    server: str
+    tcp: bool
+
+
+def _plan_dns_jobs(
+    results: list[ScanResult], console: Console, errors: Console
+) -> list[_DNSJob]:
+    jobs = []
+    for result in results:
+        dns = [service for service in result.services if service.name == "domain" and service.port == 53]
+        if not dns:
+            if any(service.name == "domain" for service in result.services):
+                errors.print(Text.assemble(
+                    ("[!]", "yellow"), f" {result.target}: DNS enumeration supports port 53 only; skipped."
+                ))
+            continue
+        server = result.scanned_address
+        if server is None:
+            try:
+                server = str(ipaddress.ip_address(result.target))
+            except ValueError:
+                errors.print(Text.assemble(
+                    ("[!]", "yellow"), f" {result.target}: Scanned IP unavailable; "
+                    "direct AXFR and subdomain web enumeration skipped."
+                ))
+        console.print(Text(
+            f"{result.target}: Direct AXFR uses TCP port 53. Fierce can query other DNS servers "
+            "and perform nearby reverse lookups; use only authorized domains."
+        ))
+        axfr = server is not None and _approve(
+            f"{result.target}: Attempt direct DNS zone transfer", console, errors
+        )
+        fierce = _approve(f"{result.target}: Run Fierce DNS enumeration", console, errors)
+        if not axfr and not fierce:
+            continue
+        suggestion = result.certificate_domains[0] if result.certificate_domains else None
+        if result.certificate_domains:
+            console.print(Text(
+                f"Certificate domain hints: {', '.join(result.certificate_domains)} (not verified DNS zones)."
+            ))
+        while True:
+            try:
+                prompt = (
+                    f"Domain for DNS enumeration on {result.target} [{suggestion}] (Enter to use, - to skip): "
+                    if suggestion else f"Domain for DNS enumeration on {result.target} (Enter to skip): "
+                )
+                domain = _prompt_input(console, prompt).strip()
+            except EOFError as exc:
+                raise ScanError("Input ended while selecting DNS domain") from exc
+            if domain == "-" or (not domain and suggestion is None):
+                console.print(Text(f"Skipped: DNS enumeration for {result.target}", style="dim"))
+                break
+            domain = domain or suggestion or ""
+            try:
+                domain = validate_target(domain)
+                try:
+                    ipaddress.ip_address(domain)
+                except ValueError:
+                    pass
+                else:
+                    raise TargetError("Enter a domain name, not an IP address")
+            except TargetError as exc:
+                errors.print(Text.assemble(("[!]", "yellow"), f" Invalid domain: {exc}"))
+                continue
+            tcp = not any(service.protocol == "udp" for service in dns)
+            if axfr:
+                jobs.append(_DNSJob(result, domain, "axfr", server or result.target, tcp))
+            if fierce:
+                jobs.append(_DNSJob(result, domain, "fierce", server or result.target, tcp))
+            break
+    return jobs
+
+
+def _execute_dns_job(
+    job: _DNSJob, timeout: int, console: Console, errors: Console
+) -> tuple[tuple[tuple[str, str], ...], int]:
+    if job.kind == "axfr":
+        return _direct_axfr(job.result, job.server, job.domain, timeout, console, errors)
+    try:
+        try:
+            server = str(ipaddress.ip_address(job.server))
+        except ValueError:
+            addresses = socket.getaddrinfo(job.server, None, type=socket.SOCK_DGRAM)
+            server = str(ipaddress.ip_address(addresses[0][4][0]))
+    except (OSError, IndexError, ValueError) as exc:
+        errors.print(Text.assemble(
+            ("[-]", "red"), f" {job.result.target}: Cannot resolve DNS server address: {exc}"
+        ))
+        return (), 1
+    args = ["--domain", job.domain, "--dns-servers", server]
+    if job.tcp:
+        args.append("--tcp")
+    console.print(Text.assemble(
+        ("[*]", "cyan"), f" {job.result.target}: Running Fierce for {job.domain} via {server}"
+    ))
+    check = _command_check("DNS", "Fierce enumeration", "fierce", args, timeout)
+    evidence = job.result.directory / f"fierce-{job.domain}.txt"
+    try:
+        evidence.write_text(
+            f"Target: {job.result.target}\nDNS server: {server}\nDomain: {job.domain}\n"
+            f"Status: {check.status}\n\n{check.details}\n", encoding="utf-8"
+        )
+    except OSError as exc:
+        errors.print(Text.assemble(("[-]", "red"), f" Cannot write {evidence}: {exc}"))
+        return (), 1
+    if check.status != "success":
+        errors.print(Text.assemble(
+            ("[-]", "red"), f" {job.result.target}: {_compact_output(check.details)}; evidence: {evidence}"
+        ))
+        return (), 1
+    zone = re.search(r"^Zone:\s*(success|failure)\s*$", check.details, re.MULTILINE)
+    if zone is None:
+        errors.print(Text.assemble(
+            ("[-]", "red"), f" {job.result.target}: Unrecognized Fierce output; evidence: {evidence}"
+        ))
+        return (), 1
+    found, rejected = _fierce_subdomains(check.details, job.domain)
+    for line in rejected:
+        errors.print(Text.assemble(
+            ("[!]", "yellow"), f" Ignoring invalid or out-of-domain Fierce result: {_compact_output(line)}"
+        ))
+    console.print(Text.assemble(
+        ("●", "red") if zone.group(1) == "success" or found else ("!", "yellow"),
+        f" {job.domain}: Fierce reports zone transfer {zone.group(1)}; "
+        f"{len(found)} subdomain(s) found; evidence: {evidence}",
+    ))
+    return found, 0
+
+
 def _prompt_fierce(
     results: list[ScanResult], timeout: int, console: Console, errors: Console,
     pending_subdomains: list[ScanResult] | None = None,
@@ -1266,6 +1426,8 @@ def _nfs_inspector(
     pause: Callable[[], None],
     resume: Callable[[], None],
     evidence_directory: Path,
+    *,
+    preapproved: bool = False,
 ) -> Callable[[str, str, int], ServiceCheck]:
     permissions: dict[str, bool] = {}
 
@@ -1274,7 +1436,7 @@ def _nfs_inspector(
             return _nfs_mount_check(target, export, timeout)
         root = os.geteuid() == 0
         label, action = "NFS mount", f"Inspecting {export}"
-        if not sys.stdin.isatty() or not console.is_terminal:
+        if not preapproved and (not sys.stdin.isatty() or not console.is_terminal):
             if root:
                 return _nfs_mount_check(target, export, timeout)
             message = f"{export}: sudo requires an interactive terminal; run as root to inspect"
@@ -1283,7 +1445,9 @@ def _nfs_inspector(
         if not root and sudo is None:
             message = f"{export}: sudo not found; run as root to inspect"
             return ServiceCheck(label, action, "error", message, message)
-        if target not in permissions:
+        if preapproved:
+            permissions[target] = True
+        elif target not in permissions:
             pause()
             try:
                 while True:
@@ -1567,6 +1731,138 @@ def _prompt_ffuf(results: list[ScanResult], wordlist: Path, console: Console, er
     return failures
 
 
+def _run_check_stages(
+    results: list[ScanResult], timeout: int, jobs: int, wordlist: Path,
+    console: Console, errors: Console,
+) -> tuple[int, int, int, int]:
+    """Collect each stage's approvals before submitting any work in that stage."""
+    by_target = {result.target: result for result in results}
+    items = [item for result in results for item in plan_service_checks(result)]
+    planned = list(items)
+    completed: list[tuple[ServiceCheckPlanItem, ServiceCheck]] = []
+    dns_jobs = _plan_dns_jobs(results, console, errors)
+    web_results = results
+    downloads: list[tuple[ScanResult, ServiceCheck]] = []
+    offered_downloads: set[tuple[str, str]] = set()
+    dns_failures = 0
+    prompt_failures = 0
+    input_ended = False
+    batches = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as executor:
+        scheduler = FollowupScheduler(
+            executor, console, errors, run_ffuf=_run_ffuf, download_ftp=_ftp_download,
+            parse_ffuf=_ffuf_results, ffuf_request_errors=_ffuf_request_errors,
+        )
+        while items or dns_jobs or web_results or downloads:
+            approved = []
+            for item in items:
+                if item.kind == "skipped":
+                    completed.append((item, execute_service_check(item, min(timeout, 15))))
+                    continue
+                label = f"{item.target}: {item.label} - {item.action}"
+                if item.kind == "nfs-mount":
+                    label += " (retain mount, try read-write, copy restricted files without size limit)"
+                try:
+                    accepted = not input_ended and _approve(label, console, errors)
+                except ScanError as exc:
+                    errors.print(Text.assemble(("[-]", "red"), f" {exc}; remaining approvals skipped."))
+                    prompt_failures += 1
+                    input_ended = True
+                    accepted = False
+                if accepted:
+                    approved.append(item)
+                else:
+                    completed.append((item, ServiceCheck(item.label, item.action, "skipped", "Check declined or unavailable without a terminal.")))
+
+            followup_plan = (
+                FollowupPlan((), (), timeout, FollowupFailures(0, 0)) if input_ended
+                else collect_followups(web_results, downloads, wordlist, timeout, console, errors)
+            )
+            mounts = [item for item in approved if item.kind == "nfs-mount"]
+            if mounts and sys.platform == "linux" and os.geteuid() != 0:
+                sudo = shutil.which("sudo")
+                if sudo is None:
+                    message = "sudo not found; cannot inspect NFS exports"
+                else:
+                    try:
+                        authentication = subprocess.run([sudo, "-v"], check=False)
+                    except OSError as exc:
+                        message = f"sudo authentication failed: {exc}"
+                    else:
+                        message = (
+                            f"sudo authentication failed (exit {authentication.returncode})"
+                            if authentication.returncode else ""
+                        )
+                if message:
+                    errors.print(Text.assemble(("[-]", "red"), f" {message}"))
+                    for item in mounts:
+                        completed.append((item, ServiceCheck(item.label, item.action, "error", message, message)))
+                    approved = [item for item in approved if item.kind != "nfs-mount"]
+
+            service_futures = {}
+            for item in approved:
+                if item.kind == "nfs-mount":
+                    inspector = _nfs_inspector(
+                        console, lambda: None, lambda: None, by_target[item.target].directory,
+                        preapproved=True,
+                    )
+                    future = executor.submit(inspector, item.target, item.export, min(timeout, 15))
+                else:
+                    future = executor.submit(execute_service_check, item, min(timeout, 15))
+                service_futures[future] = item
+            dns_futures = {
+                executor.submit(_execute_dns_job, job, timeout, console, errors): job for job in dns_jobs
+            }
+            batch = scheduler.submit(followup_plan)
+            batches.append(batch)
+            concurrent.futures.wait([*service_futures, *dns_futures, *batch.futures])
+            for future, item in service_futures.items():
+                completed.append((item, future.result()))
+            discovered: dict[tuple[str, str], list[tuple[str, str]]] = {}
+            for future, job in dns_futures.items():
+                subdomains, failures = future.result()
+                dns_failures += failures
+                discovered.setdefault((job.result.target, job.domain), []).extend(subdomains)
+
+            web_results = []
+            for (target, domain), subdomains in discovered.items():
+                if subdomains:
+                    unique = dict(subdomains)
+                    server = by_target[target].scanned_address or target
+                    try:
+                        ipaddress.ip_address(server)
+                    except ValueError:
+                        continue
+                    dns_failures += _prepare_subdomains(
+                        by_target[target], server, tuple(unique.items()), web_results, console, errors,
+                    )
+            dns_jobs = []
+            downloads = []
+            for item, check in completed:
+                if item.kind == "ftp-login" and check.status == "success" and check.username:
+                    key = (item.target, item.label)
+                    if key not in offered_downloads:
+                        offered_downloads.add(key)
+                        downloads.append((by_target[item.target], check))
+            items = list(plan_service_check_followups(completed, planned))
+            planned.extend(items)
+
+        check_failures = prompt_failures
+        for result in results:
+            _print_section(console, f"{result.target} | Additional Service Checks")
+            checks = [check for item, check in completed if item.target == result.target]
+            check_failures += _print_checks(
+                result, timeout, console, errors, lambda *_: None, prepared_checks=checks,
+            )
+        ffuf_failures = ftp_failures = 0
+        for batch in batches:
+            outcome = scheduler.finish(batch)
+            ffuf_failures += outcome.ffuf
+            ftp_failures += outcome.ftp
+    return check_failures, dns_failures, ffuf_failures, ftp_failures
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1604,7 +1900,6 @@ def main(argv: list[str] | None = None) -> int:
     check_failures = 0
     discovery_errors: queue.SimpleQueue[str] = queue.SimpleQueue()
     completed_results: list[ScanResult] = []
-    pending_ftp: list[tuple[ScanResult, ServiceCheck]] = []
     with Progress(
         SpinnerColumn(),
         TextColumn("{task.description}", style="cyan", markup=False),
@@ -1642,12 +1937,6 @@ def main(argv: list[str] | None = None) -> int:
                 target_tasks[target], total=100, completed=percent,
                 description=f"{target}: {phases[target]} ({stage})",
                 status=f"{percent:.2f}%", refresh=True,
-            )
-
-        def check_progress(target: str, service: str, action: str) -> None:
-            progress.reset(
-                target_tasks[target], total=None, visible=True,
-                description=f"{target}: {service} - {action}", status="checking",
             )
 
         def discovery_result(target: str, result: HostDiscovery) -> None:
@@ -1698,20 +1987,6 @@ def main(argv: list[str] | None = None) -> int:
                 _print_result(result, console)
                 if args.check:
                     completed_results.append(result)
-                    progress.reset(
-                        target_tasks[target], total=None, visible=True,
-                        description=f"{target}: Preparing additional service checks", status="checking",
-                    )
-                    _print_section(console, f"{target} | Additional Service Checks")
-                    inspect_nfs = _nfs_inspector(console, progress.stop, progress.start, result.directory)
-                    check_failures += _print_checks(
-                        result, args.timeout, console, errors,
-                        lambda service, action: check_progress(target, service, action),
-                        inspect_nfs,
-                        progress.stop,
-                        pending_ftp,
-                    )
-                    progress.start()
             except ScanError as exc:
                 failures += 1
                 errors.print(Text.assemble(("[-]", "red"), f" {target}: {exc}"))
@@ -1721,14 +1996,15 @@ def main(argv: list[str] | None = None) -> int:
                 if total_task is not None:
                     progress.update(total_task, advance=1, status=f"{processed_count}/{len(targets)}")
 
-    pending_subdomains: list[ScanResult] = []
-    dns_failures = _prompt_fierce(
-        completed_results, args.timeout, console, errors, pending_subdomains,
-    ) if args.check else 0
-    ffuf_failures = _prompt_ffuf(
-        [*completed_results, *pending_subdomains], args.wordlist, console, errors,
-    ) if args.check else 0
-    ftp_failures = _prompt_ftp_downloads(pending_ftp, args.timeout, console, errors) if args.check else 0
+    dns_failures = ffuf_failures = ftp_failures = 0
+    if args.check:
+        try:
+            check_failures, dns_failures, ffuf_failures, ftp_failures = _run_check_stages(
+                completed_results, args.timeout, args.jobs, args.wordlist, console, errors,
+            )
+        except ScanError as exc:
+            check_failures += 1
+            errors.print(Text.assemble(("[-]", "red"), f" {exc}"))
     discovery_error_count = discovery_errors.qsize()
     has_errors = failures or discovery_error_count or check_failures or dns_failures or ffuf_failures or ftp_failures
     style = "yellow" if has_errors else "green"

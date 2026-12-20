@@ -18,10 +18,185 @@ from rich.console import Console
 from scanpilot.scanner import DetectedService, ScanResult
 from scanpilot.cli import _nfs_inspector
 from scanpilot.service_checks import (
-    ServiceCheck, _command_check, _ftp_check, _ftp_download, _ftp_listing, _nfs_command,
+    ServiceCheck, ServiceCheckPlanItem, _command_check, _ftp_check, _ftp_download, _ftp_listing, _nfs_command,
     _nfs_copy_if_restricted, _nfs_mount_check,
-    run_service_checks,
+    execute_service_check, plan_service_check_followups, plan_service_checks, run_service_checks,
 )
+
+
+class ServiceCheckPlanningTests(unittest.TestCase):
+    def result(self, *services: DetectedService, target: str = "remote") -> ScanResult:
+        return ScanResult(target, Path("test"), (), (), (), (), services)
+
+    def test_initial_plan_is_unique_and_has_no_side_effects(self) -> None:
+        services = (
+            DetectedService(21, "tcp", "ftp"), DetectedService(21, "tcp", "ftp"),
+            DetectedService(80, "tcp", "http"), DetectedService(443, "tcp", "https"),
+            DetectedService(53, "tcp", "domain"), DetectedService(53, "udp", "domain"),
+            DetectedService(139, "tcp", "netbios-ssn"), DetectedService(445, "tcp", "microsoft-ds"),
+            DetectedService(445, "tcp", "netbios-ssn"), DetectedService(6379, "tcp", "redis"),
+            DetectedService(111, "tcp", "rpcbind"), DetectedService(111, "udp", "rpcbind"),
+            DetectedService(2049, "tcp", "nfs"), DetectedService(20048, "udp", "mountd"),
+            DetectedService(22, "tcp", "ssh"), DetectedService(9999, "udp", "unknown"),
+        )
+        with (
+            patch("scanpilot.service_checks._command_check") as command,
+            patch("scanpilot.service_checks._ftp_check") as ftp,
+            patch("scanpilot.service_checks._nfs_mount_check") as mount,
+        ):
+            items = plan_service_checks(self.result(*services))
+        command.assert_not_called()
+        ftp.assert_not_called()
+        mount.assert_not_called()
+        self.assertEqual(
+            [item.kind for item in items],
+            ["ftp-login", "http-whatweb", "http-whatweb", "dns-soa", "dns-soa",
+             "smb-shares", "smb-shares", "redis-ping", "rpc-list", "nfs-exports",
+             "skipped", "skipped"],
+        )
+        self.assertEqual(len({item.key for item in items}), len(items))
+        self.assertIn("Credentials required", execute_service_check(items[-2], 10).details)
+        self.assertEqual(execute_service_check(items[-1], 10).status, "skipped")
+
+    def test_individual_initial_actions_use_expected_helpers_and_arguments(self) -> None:
+        services = (
+            DetectedService(21, "tcp", "ftp"), DetectedService(8443, "tcp", "http", tls=True),
+            DetectedService(5353, "tcp", "domain"), DetectedService(53, "udp", "domain"),
+            DetectedService(445, "tcp", "microsoft-ds", smb_host_evidence=True),
+            DetectedService(6380, "tcp", "redis", tls=True),
+            DetectedService(111, "tcp", "rpcbind"), DetectedService(2049, "tcp", "nfs"),
+        )
+        items = plan_service_checks(self.result(*services, target="2001:db8::1"))
+        with (
+            patch("scanpilot.service_checks._ftp_check") as ftp,
+            patch("scanpilot.service_checks._ftp_listing") as listing,
+            patch("scanpilot.service_checks._nfs_mount_check") as mount,
+            patch("scanpilot.service_checks._command_check") as command,
+        ):
+            ftp.return_value = ServiceCheck(items[0].label, items[0].action, "success", "ok", username="ftp")
+            command.side_effect = lambda label, action, program, args, timeout: ServiceCheck(
+                label, action, "success", "PONG" if program == "redis-cli" else "output"
+            )
+            checks = [execute_service_check(item, 7) for item in items]
+        ftp.assert_called_once_with("2001:db8::1", services[0], 7)
+        listing.assert_not_called()
+        mount.assert_not_called()
+        calls = [(call.args[2], call.args[3]) for call in command.call_args_list]
+        self.assertEqual([program for program, _ in calls],
+                         ["whatweb", "dig", "dig", "smbclient", "redis-cli", "rpcinfo", "showmount"])
+        self.assertEqual(calls[0][1], ["--color=never", "--follow-redirect=never", "-a", "1",
+                                      "https://[2001:db8::1]:8443"])
+        self.assertIn("+tcp", calls[1][1])
+        self.assertNotIn("+tcp", calls[2][1])
+        self.assertEqual(calls[3][1], ["-L", "2001:db8::1", "-U", "%", "-N", "-p", "445"])
+        self.assertIn("port unconfirmed", items[4].action)
+        self.assertEqual(calls[4][1], ["-h", "2001:db8::1", "-p", "6380", "--tls", "PING"])
+        self.assertEqual(calls[5][1], ["-p", "2001:db8::1"])
+        self.assertEqual(calls[6][1], ["-e", "2001:db8::1"])
+        self.assertIn("Technology fingerprint:", checks[1].details)
+        self.assertEqual(checks[5].details, "PING accepted without authentication.")
+
+    def test_followups_are_separate_and_require_success(self) -> None:
+        initial = plan_service_checks(self.result(
+            DetectedService(21, "tcp", "ftp"), DetectedService(111, "tcp", "rpcbind"),
+        ))
+        ftp, rpc = initial
+        login = ServiceCheck(ftp.label, ftp.action, "success", "ok", username="ftp")
+        rpc_check = ServiceCheck(
+            rpc.label, rpc.action, "success", "program vers proto port service\n100005 3 tcp 20048\n"
+        )
+        followups = plan_service_check_followups([(ftp, login), (rpc, rpc_check)], initial)
+        self.assertEqual([item.kind for item in followups], ["ftp-listing", "nfs-exports"])
+        with (
+            patch("scanpilot.service_checks._ftp_listing") as listing,
+            patch("scanpilot.service_checks._command_check") as command,
+            patch("scanpilot.service_checks._nfs_mount_check") as mount,
+        ):
+            listing.return_value = ServiceCheck(followups[0].label, followups[0].action, "success", "files")
+            command.return_value = ServiceCheck(
+                followups[1].label, followups[1].action, "success",
+                "Export list for remote:\n/a *\n/b hosts\n/a other\n",
+            )
+            self.assertEqual(execute_service_check(followups[0], 5), listing.return_value)
+            export_check = execute_service_check(followups[1], 5)
+            mount.assert_not_called()
+            mounts = plan_service_check_followups([(followups[1], export_check)], initial + followups)
+            mount.assert_not_called()
+            self.assertEqual([item.export for item in mounts], ["/a", "/b"])
+            mount.return_value = ServiceCheck("NFS mount", "Inspecting /b", "success", "ok")
+            self.assertEqual(execute_service_check(mounts[1], 5), mount.return_value)
+            mount.assert_called_once_with("remote", "/b", 5)
+        listing.assert_called_once_with("remote", 21, "ftp", 5)
+        command.assert_called_once_with("NFS", "Listing exports", "showmount", ["-e", "remote"], 5)
+        self.assertEqual(plan_service_check_followups([(ftp, login), (rpc, rpc_check)], initial + followups), ())
+        self.assertEqual(plan_service_check_followups([(followups[1], export_check)], initial + followups + mounts), ())
+
+    def test_planned_nfs_suppresses_rpc_discovery_even_when_not_executed(self) -> None:
+        initial = plan_service_checks(self.result(
+            DetectedService(111, "tcp", "rpcbind"), DetectedService(2049, "tcp", "nfs")
+        ))
+        rpc = initial[0]
+        check = ServiceCheck(rpc.label, rpc.action, "success",
+                             "program vers proto port service\n100003 3 tcp 2049 nfs\n")
+        self.assertEqual(plan_service_check_followups([(rpc, check)], initial), ())
+        other_host = plan_service_checks(self.result(DetectedService(2049, "tcp", "nfs"), target="other"))
+        self.assertEqual(len(plan_service_check_followups([(rpc, check)], other_host)), 1)
+
+    def test_failed_malformed_or_mismatched_results_never_unlock_followups(self) -> None:
+        ftp, rpc, nfs = plan_service_checks(self.result(
+            DetectedService(21, "tcp", "ftp"), DetectedService(111, "tcp", "rpcbind"),
+            DetectedService(2049, "tcp", "nfs"),
+        ))
+        valid_rpc = "program vers proto port service\n100003 3 tcp 2049 nfs\n"
+        cases = [
+            (ftp, ServiceCheck(ftp.label, ftp.action, "negative", "denied", username="ftp")),
+            (ftp, ServiceCheck(ftp.label, ftp.action, "success", "ok")),
+            (ftp, ServiceCheck("wrong", ftp.action, "success", "ok", username="ftp")),
+            (rpc, ServiceCheck(rpc.label, rpc.action, "error", valid_rpc)),
+            (rpc, ServiceCheck(rpc.label, rpc.action, "success", "100003 3 tcp 2049 nfs")),
+            (rpc, ServiceCheck(rpc.label, rpc.action, "success", "program vers proto port service\n100003 3 tcp bad nfs")),
+            (rpc, ServiceCheck(rpc.label, rpc.action, "success", "program vers proto port service\n100000 3 tcp 111 nfs")),
+            (nfs, ServiceCheck(nfs.label, nfs.action, "error", "Export list for remote:\n/a *")),
+            (nfs, ServiceCheck(nfs.label, nfs.action, "success", "/a *")),
+            (nfs, ServiceCheck(nfs.label, nfs.action, "success", "Export list for remote:\n/a *\nnot-an-export")),
+            (nfs, ServiceCheck(nfs.label, nfs.action, "success", "Export list for remote:")),
+        ]
+        for item, check in cases:
+            with self.subTest(check=check):
+                self.assertEqual(plan_service_check_followups([(item, check)], ()), ())
+
+    def test_execution_failures_and_invalid_items(self) -> None:
+        ftp, redis, rpc = plan_service_checks(self.result(
+            DetectedService(990, "tcp", "ftps", tls=True),
+            DetectedService(6379, "tcp", "redis"), DetectedService(111, "tcp", "rpcbind"),
+        ))
+        with patch("scanpilot.service_checks.ftplib.FTP") as client:
+            self.assertEqual(execute_service_check(ftp, 5).status, "skipped")
+            client.assert_not_called()
+        with patch("scanpilot.service_checks._command_check") as command:
+            command.return_value = ServiceCheck(redis.label, redis.action, "success", "NOAUTH")
+            self.assertEqual(execute_service_check(redis, 5).status, "negative")
+            error = ServiceCheck(rpc.label, rpc.action, "error", "missing")
+            command.return_value = error
+            self.assertEqual(execute_service_check(rpc, 5), error)
+            command.side_effect = RuntimeError("unexpected failure")
+            with self.assertRaisesRegex(RuntimeError, "unexpected failure"):
+                execute_service_check(rpc, 5)
+        with patch("scanpilot.service_checks.shutil.which", return_value=None):
+            self.assertEqual(execute_service_check(rpc, 5).status, "error")
+        with (
+            patch("scanpilot.service_checks.shutil.which", return_value="rpcinfo"),
+            patch("scanpilot.service_checks.subprocess.run", side_effect=subprocess.TimeoutExpired("rpcinfo", 5)),
+        ):
+            self.assertIn("timed out", execute_service_check(rpc, 5).details)
+        for item in (
+            ServiceCheckPlanItem("ftp-listing", "remote", "FTP", "Listing", ftp.service),
+            ServiceCheckPlanItem("nfs-mount", "remote", "NFS", "Mount"),
+            ServiceCheckPlanItem("dns-soa", "remote", "DNS", "Query"),
+            ServiceCheckPlanItem("unknown", "remote", "Unknown", "Action"),
+        ):
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                execute_service_check(item, 5)
 
 
 class ServiceCheckTests(unittest.TestCase):
